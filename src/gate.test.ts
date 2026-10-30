@@ -54,14 +54,22 @@ function makeCtx(
   calls: DelegateCall[];
   notifications: Array<{ msg: string; level: string }>;
   dialogs: Array<{ title: string; body: string; choices?: string[] }>;
+  statuses: Array<{ id: string; text: string | undefined }>;
+  scheduled: Array<() => void>;
 } {
   const calls: DelegateCall[] = [];
   const notifications: Array<{ msg: string; level: string }> = [];
   const dialogs: Array<{ title: string; body: string; choices?: string[] }> = [];
+  const statuses: Array<{ id: string; text: string | undefined }> = [];
+  const scheduled: Array<() => void> = [];
   const raw = {
     hasUI: opts.hasUI ?? true,
     cwd: opts.cwd ?? process.cwd(),
     sessionManager: opts.sessionManager,
+    setTimeout: (fn: () => void, _ms: number) => {
+      scheduled.push(fn);
+      return 0;
+    },
     ui: {
       confirm:
         opts.confirm
@@ -75,7 +83,9 @@ function makeCtx(
             return opts.select!(title, choices);
           }
         : undefined,
-      setStatus: () => {},
+      setStatus: (id: string, text: string | undefined) => {
+        statuses.push({ id, text });
+      },
       notify: (msg: string, level: string) => notifications.push({ msg, level }),
     },
     invokeTool: opts.invokeTool
@@ -87,7 +97,7 @@ function makeCtx(
   // The fixture's concrete invokeTool cannot satisfy the generic
   // <TDetails> contract; the cast is the test-side concession.
   const ctx = raw as unknown as ExtensionCtx;
-  return { ctx, calls, notifications, dialogs };
+  return { ctx, calls, notifications, dialogs, statuses, scheduled };
 }
 
 interface Rig {
@@ -175,7 +185,7 @@ describe("BashGate", () => {
     const { factory, children } = fakeChildFactory([{ replyText: lowVerdict }], {});
     const rig = makeRig(factory, children);
     const updates: string[] = [];
-    const { ctx, calls, notifications } = makeCtx();
+    const { ctx, calls, notifications, statuses, scheduled } = makeCtx();
     const result = await rig.gate.execute(
       { command: "ls -la" },
       undefined,
@@ -185,8 +195,63 @@ describe("BashGate", () => {
     expect(result.content[0].text).toBe("delegated");
     expect(calls).toHaveLength(1);
     expect(children).toHaveLength(1);
-    expect(updates.some((line) => line.includes("approved"))).toBe(true);
+    // The gate must never stream into the tool card: a host that freezes
+    // the first streamed update would hide the delegated command's output
+    // behind a marker line.
+    expect(updates).toHaveLength(0);
+    // Marker surface = transient status row: the analyzing status is
+    // replaced by the approval marker, which auto-clears on the managed
+    // timer.
+    const approval = statuses.find((s) => s.text?.includes("approved"));
+    expect(approval).toBeDefined();
+    const seq = statuses.filter((s) => s.id === approval!.id).map((s) => s.text);
+    expect(seq[0]).toContain("Reviewing command");
+    expect(seq[1]).toBe(approval!.text);
+    expect(scheduled.length).toBeGreaterThan(0);
+    for (const fn of scheduled) fn();
+    expect(statuses.some((s) => s.id === approval!.id && s.text === undefined)).toBe(true);
     expect(notifications.some((n) => n.msg.includes("Auto-approved") && n.level === "info")).toBe(true);
+    await rig.dispose();
+  });
+
+  test("broken status surfaces never fail the call", async () => {
+    const { factory, children } = fakeChildFactory([{ replyText: lowVerdict }], {});
+    const rig = makeRig(factory, children);
+    const { ctx, calls } = makeCtx();
+    ctx.ui.setStatus = () => {
+      throw new Error("status row unavailable");
+    };
+    ctx.setTimeout = () => {
+      throw new Error("managed timer unavailable");
+    };
+    const result = await rig.gate.execute({ command: "ls" }, undefined, undefined, ctx);
+    expect(result.content[0].text).toBe("delegated");
+    expect(calls).toHaveLength(1);
+    await rig.dispose();
+  });
+
+  test("blocked verdict: no tool-card updates, analyzing status cleared, denial text returned", async () => {
+    const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
+    const rig = makeRig(factory, children);
+    const updates: string[] = [];
+    const { ctx, calls, notifications, statuses } = makeCtx();
+    const result = await rig.gate.execute(
+      { command: "git push --force origin main" },
+      undefined,
+      (u: Update) => pushUpdates(updates, u),
+      ctx,
+    );
+    expect(result.isError).toBe(true);
+    expect(calls).toHaveLength(0);
+    // The denial rides the returned result; nothing streams into the card.
+    expect(updates).toHaveLength(0);
+    expect(result.content[0].text.length).toBeGreaterThan(0);
+    // The analyzing status is cleared on the blocked path, and no approval
+    // marker is shown.
+    expect(statuses[0]?.text).toContain("Reviewing command");
+    expect(statuses.some((s) => s.id === statuses[0]?.id && s.text === undefined)).toBe(true);
+    expect(statuses.some((s) => s.text?.includes("approved"))).toBe(false);
+    expect(notifications.some((n) => n.level === "warning")).toBe(true);
     await rig.dispose();
   });
 
@@ -233,7 +298,7 @@ describe("BashGate", () => {
     const { factory, children } = fakeChildFactory([{ replyText: lowVerdict }], {});
     const rig = makeRig(factory, children, { display: "off" });
     const updates: string[] = [];
-    const { ctx, calls, notifications } = makeCtx();
+    const { ctx, calls, notifications, statuses } = makeCtx();
     await rig.gate.execute(
       { command: "ls" },
       undefined,
@@ -242,6 +307,7 @@ describe("BashGate", () => {
     );
     expect(calls).toHaveLength(1);
     expect(updates).toHaveLength(0);
+    expect(statuses).toHaveLength(0);
     expect(notifications).toHaveLength(0);
     await rig.dispose();
   });
@@ -250,7 +316,7 @@ describe("BashGate", () => {
     const { factory, children } = fakeChildFactory([{ replyText: lowVerdict }], {});
     const rig = makeRig(factory, children, { display: "toast" });
     const updates: string[] = [];
-    const { ctx, calls, notifications } = makeCtx();
+    const { ctx, calls, notifications, statuses } = makeCtx();
     await rig.gate.execute(
       { command: "ls" },
       undefined,
@@ -259,6 +325,7 @@ describe("BashGate", () => {
     );
     expect(calls).toHaveLength(1);
     expect(updates).toHaveLength(0);
+    expect(statuses).toHaveLength(0);
     expect(notifications).toHaveLength(1);
     expect(notifications[0]?.level).toBe("info");
     expect(notifications[0]?.msg).toContain("Auto-approved");
@@ -280,12 +347,15 @@ describe("BashGate", () => {
       ] as const) {
         fs.writeFileSync(file, JSON.stringify({ settings: { "auto-approve": { display } } }));
         const updates: string[] = [];
-        const { ctx, notifications } = makeCtx();
+        const { ctx, notifications, statuses } = makeCtx();
         const result = await rig.gate.execute(
           { command: "pwd" }, undefined, (u: Update) => pushUpdates(updates, u), ctx,
         );
         expect(result.content[0].text).toBe("delegated");
-        expect(updates.some((line) => line.includes("approved"))).toBe(marker);
+        // The tool-card stream stays empty in every display mode; the
+        // marker surface lives on the status row instead.
+        expect(updates).toHaveLength(0);
+        expect(statuses.some((s) => s.text?.includes("approved"))).toBe(marker);
         expect(notifications.some((n) => n.msg.includes("Auto-approved"))).toBe(toast);
       }
     } finally {
@@ -1069,13 +1139,13 @@ describe("BashGate silent-judge fallback", () => {
     await rig.dispose();
   });
 
-  test("marker mode keeps a fallback warning in the tool card without a toast", async () => {
+  test("marker mode keeps a fallback warning on the status row without a toast", async () => {
     const { factory, children } = fakeChildFactory(
       [{ replyText: null }, { replyText: lowVerdict }],
       { replyText: lowVerdict },
     );
     const rig = makeRig(factory, children, { display: "marker" });
-    const { ctx, notifications } = makeCtx();
+    const { ctx, notifications, statuses } = makeCtx();
     const updates: string[] = [];
     try {
       const result = await rig.gate.execute(
@@ -1083,7 +1153,8 @@ describe("BashGate silent-judge fallback", () => {
       );
       expect(result.content[0].text).toBe("delegated");
       expect(notifications).toEqual([]);
-      expect(updates.some((line) => line.includes("approved") && line.includes("Judge produced no output"))).toBe(true);
+      expect(updates).toHaveLength(0);
+      expect(statuses.some((s) => s.text?.includes("approved") && s.text.includes("Judge produced no output"))).toBe(true);
     } finally {
       await rig.dispose();
     }
@@ -1378,7 +1449,7 @@ describe("EvalGate", () => {
     const { factory, children } = fakeChildFactory([{ replyText: lowVerdict }], {});
     const rig = makeRig(factory, children, {}, undefined, EvalGate);
     const updates: string[] = [];
-    const { ctx, calls, notifications } = makeCtx();
+    const { ctx, calls, notifications, statuses } = makeCtx();
     const result = await rig.gate.execute(
       { language: "js", code: "console.log(1)" },
       undefined,
@@ -1389,7 +1460,8 @@ describe("EvalGate", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]?.params).toEqual({ language: "js", code: "console.log(1)" });
     expect(children).toHaveLength(1);
-    expect(updates.some((line) => line.includes("approved"))).toBe(true);
+    expect(updates).toHaveLength(0);
+    expect(statuses.some((s) => s.text?.includes("approved"))).toBe(true);
     expect(notifications.some((n) => n.level === "info" && n.msg.includes("Auto-approved"))).toBe(true);
     await rig.dispose();
   });

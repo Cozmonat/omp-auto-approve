@@ -87,7 +87,7 @@ Use these commands without restarting OMP. Changes persist, and command argument
 
 /auto-approve display           # show the current display mode
 /auto-approve display off       # hide approval markers and toasts
-/auto-approve display marker    # show a marker inside the tool call
+/auto-approve display marker    # show transient markers on the status row
 /auto-approve display toast     # show only the result toast
 /auto-approve display both      # show a marker and result toast (default)
 
@@ -100,7 +100,7 @@ Use these commands without restarting OMP. Changes persist, and command argument
 /auto-approve fallback ask      # offer allow-once/deny when a UI and summary are available
 ```
 
-Approval feedback, including judge-fallback diagnostics, follows the selected display mode: `marker` does not produce approval toasts, and `toast` does not stream assessment lines into the tool card. Blocked results still produce a warning toast in UI sessions, even with `display: "off"`. Slash-command confirmations are also always shown. Turning the extension off bypasses all model review; it does not make commands safer.
+Approval feedback, including judge-fallback diagnostics, follows the selected display mode: `marker` shows transient status-row entries (a reviewing status, then an auto-clearing approval marker) and no approval toasts, and `toast` shows assessment toasts without status-row markers. Markers never ride the tool's update stream or its result, so the delegated command's output and every denial's reason reach the agent intact — including in hosts that render only the first streamed tool update. Blocked results still produce a warning toast in UI sessions, even with `display: "off"`. Slash-command confirmations are also always shown. Turning the extension off bypasses all model review; it does not make commands safer.
 
 While enabled, Auto Approve appends safe-call guidance to the agent's system prompt before each request, preserving the host's existing instructions. It encourages inspection before mutation, explicit targets, and bounded, reversible changes, and forbids evading a denial through another tool or weakening the classifier. Assessment failures are distinguished from unsafe-operation verdicts. Runtime on/off changes affect guidance starting with the next request; disabling does not retract instructions from an already-running request. Guidance is advisory, not a guarantee of approval or safety.
 
@@ -159,6 +159,7 @@ The extension must be able to resolve the OMP executable for subprocess-based re
 | Model timeout | Increase `timeoutMs` or choose a faster model. |
 | Provider context-length error | Reduce input budgets or use a model with a larger context window. |
 | Routine commands repeatedly trigger review | Check the judge model's risk ratings and your `blockRisk` setting. Risk ratings vary between models. |
+| Command output shows only a reviewing/approval marker line | The host freezes streamed tool updates. Upgrade the extension: markers now use the status row and never touch the tool stream, so output is preserved in every host. |
 
 Diagnostic logs are written to `~/.omp/logs/auto-approve.log`. The rotating log records identifiers and verdicts rather than raw commands, with failure details redacted.
 

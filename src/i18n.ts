@@ -23,7 +23,6 @@ interface Dictionary {
   notifyApproved: string;
   notifyBlocked: string;
   markerApproved: string;
-  markerBlocked: string;
   reasonFallback: string;
   reasonDeny: string;
   reasonHighRisk: string;
@@ -101,7 +100,6 @@ const EN: Dictionary = {
   notifyJudgeSilent: "⚠️ Judge produced no output (verdict from {0})",
   notifyNativeFailed: "⚠️ Native judge failed (verdict from {0})",
   markerApproved: "auto-approve: approved — {0}{1}",
-  markerBlocked: "auto-approve: blocked ({0})",
   reasonFallback: "judge unavailable",
   reasonDeny: "judge declined",
   reasonHighRisk: "high risk",
@@ -129,9 +127,9 @@ const EN: Dictionary = {
   cmdDisplayDescription: "set where approval markers appear (off|marker|toast|both)",
   cmdRiskDescription: "set the block risk level (medium|high)",
   cmdDisplayOffDescription: "no markers at all",
-  cmdDisplayMarkerDescription: "tool-card line only",
+  cmdDisplayMarkerDescription: "status-row markers only",
   cmdDisplayToastDescription: "chat toast only",
-  cmdDisplayBothDescription: "tool-card line and chat toast",
+  cmdDisplayBothDescription: "status-row markers and chat toast",
   cmdRiskMediumDescription: "block medium and high risk",
   cmdRiskHighDescription: "block high risk only",
   cmdFallbackDescription: "set the policy when the risk threshold is crossed (ask|block)",
@@ -177,7 +175,6 @@ const ZH: Dictionary = {
   notifyJudgeSilent: "⚠️ 裁判未产生任何输出(判定来自 {0})",
   notifyNativeFailed: "⚠️ 原生裁判失败(判定来自 {0})",
   markerApproved: "auto-approve: 已批准 — {0}{1}",
-  markerBlocked: "auto-approve: 已拦截({0})",
   reasonFallback: "裁判不可用",
   reasonDeny: "裁判拒绝",
   reasonHighRisk: "高风险",
@@ -205,9 +202,9 @@ const ZH: Dictionary = {
   cmdDisplayDescription: "设置展示位置 (off|marker|toast|both)",
   cmdRiskDescription: "设置拦截的风险等级 (medium|high)",
   cmdDisplayOffDescription: "不展示任何标记",
-  cmdDisplayMarkerDescription: "仅工具卡片标记",
+  cmdDisplayMarkerDescription: "仅状态栏标记",
   cmdDisplayToastDescription: "仅聊天提示",
-  cmdDisplayBothDescription: "工具卡片标记与聊天提示",
+  cmdDisplayBothDescription: "状态栏标记与聊天提示",
   cmdRiskMediumDescription: "拦截中、高风险",
   cmdRiskHighDescription: "仅拦截高风险",
   cmdFallbackDescription: "设置风险阈值被越过时的策略 (ask|block)",

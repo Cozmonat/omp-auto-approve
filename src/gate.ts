@@ -21,9 +21,14 @@
  * finding / judge unavailable, and a headless note) so it can choose a
  * safer alternative.
  *
- * Surfaces per display setting: marker = streamed tool-card line (including
- * the "analyzing" status), notify = chat toast (UI sessions only).  Blocked
- * verdicts are always toasted regardless of the display setting.
+ * Surfaces per display setting: marker = transient status-row feedback
+ * (the "analyzing" status, then the approval marker, auto-cleared),
+ * notify = chat toast (UI sessions only).  The gate never streams
+ * tool-card updates: a host that renders only the first streamed update
+ * would otherwise hide the delegated command's output — or a denial's
+ * reason — behind a marker line.  Blocked verdicts are always toasted
+ * regardless of the display setting, and their reason rides the returned
+ * result.
  */
 import {
   buildJudgePrompt,
@@ -163,6 +168,21 @@ export const EVAL_TOOL_SPEC: ToolSpec = {
 /** Cap on the deep reviewer's summary quoted in a model-facing denial. */
 const DEEP_SUMMARY_MAX_CHARS = 300;
 
+/** Approval markers auto-clear this many milliseconds after the verdict. */
+const STATUS_MARKER_MS = 5_000;
+
+/** Status-row ids are unique per gated call, so parallel calls never
+ *  clobber each other's marker. */
+let gateStatusVersion = 0;
+
+/** Mutable status-row state shared between execute() (which clears a
+ *  leftover analyzing status) and the pipeline (which takes the row over
+ *  for the approval marker). */
+interface GateStatus {
+  id: string;
+  open: boolean;
+}
+
 /** Localized label for a judge risk rating. */
 function riskLabel(t: I18n, risk: JudgeVerdict["risk"] | undefined): string {
   if (!risk) return t.format("riskLow");
@@ -227,7 +247,7 @@ export class ToolGate {
     onUpdate: ToolUpdateCallback,
     ctx: ExtensionCtx,
   ): Promise<AgentToolResult> {
-    const { config, i18n: t, logger, invoker } = this.deps;
+    const { config, i18n: t, logger } = this.deps;
     const spec = this.spec;
     const log = (message: string) => logger.log(`${spec.name}: ${message}`);
     const cfg: AutoApproveConfig = config.config;
@@ -252,12 +272,40 @@ export class ToolGate {
     }
 
     const surfaces = displaySurfaces(cfg);
+    // The analyzing status rides the status row, never the tool-card
+    // stream: a host that renders only the first streamed update would
+    // otherwise freeze the card on a marker line, hiding the delegated
+    // command's real output (and every denial's reason text).
+    const status: GateStatus = { id: `auto-approve-${spec.name}-${++gateStatusVersion}`, open: false };
     if (surfaces.marker) {
-      onUpdate?.({
-        content: [{ type: "text", text: t.format(subjectInfo.kind === "eval" ? "analyzingEval" : "analyzing") }],
-      });
+      this.status(ctx, status.id, t.format(subjectInfo.kind === "eval" ? "analyzingEval" : "analyzing"));
+      status.open = true;
     }
+    try {
+      return await this.assessAndRun(params, signal, onUpdate, ctx, cfg, status, subject, subjectInfo);
+    } finally {
+      // The analyzing status never outlives the call; once an approval
+      // marker owns the row (status.open === false) it auto-clears instead.
+      if (status.open) this.status(ctx, status.id, undefined);
+    }
+  }
 
+  /** The assessment pipeline: first-pass verdict, judge-lane fallback,
+   *  deep review, optional confirmation, then delegation or denial. */
+  private async assessAndRun(
+    params: unknown,
+    signal: AbortSignal | undefined,
+    onUpdate: ToolUpdateCallback,
+    ctx: ExtensionCtx,
+    cfg: AutoApproveConfig,
+    status: GateStatus,
+    subject: string,
+    subjectInfo: SubjectInfo,
+  ): Promise<AgentToolResult> {
+    const { i18n: t, logger, invoker } = this.deps;
+    const spec = this.spec;
+    const log = (message: string) => logger.log(`${spec.name}: ${message}`);
+    const surfaces = displaySurfaces(cfg);
     // The prompts must describe where the subject executes: a per-call
     // `cwd` param (bash) wins over the session cwd — delegate() runs the
     // native tool with the original params, so relative paths resolve
@@ -366,7 +414,11 @@ export class ToolGate {
       const suffix = summary ? `: ${summary}` : "";
       if (surfaces.marker) {
         const marker = t.format("markerApproved", label, suffix);
-        onUpdate?.({ content: [{ type: "text", text: laneNote ? `${marker}\n${laneNote}` : marker }] });
+        // The approval marker takes over the analyzing row and auto-clears;
+        // execute()'s finally leaves it alone (status.open === false).
+        this.status(ctx, status.id, laneNote ? `${marker}\n${laneNote}` : marker);
+        status.open = false;
+        this.scheduleStatusClear(ctx, status.id);
       }
       if (ctx.hasUI && surfaces.notify) {
         const approved = t.format("notifyApproved", label, suffix);
@@ -456,9 +508,6 @@ export class ToolGate {
       log(`deep analysis (${deep.model}) did not clear the subject (risk=${deep.verdict?.risk ?? "unknown"}); blocking`);
     }
     const denialText = this.denialText(t, decision.reason, verdict, outcome, ctx.hasUI, deepNote);
-    if (surfaces.marker) {
-      onUpdate?.({ content: [{ type: "text", text: t.format("markerBlocked", reasonText) }] });
-    }
     if (ctx.hasUI) {
       this.notify(ctx, t.format("notifyBlocked", reasonText), "warning");
     }
@@ -496,6 +545,36 @@ export class ToolGate {
     } catch {
       try {
         this.deps.logger.log(`${this.spec.name}: verdict notification failed`);
+      } catch {}
+    }
+  }
+
+  /** Best-effort status-row update; a broken ui surface must never fail
+   *  the tool call. */
+  private status(ctx: ExtensionCtx, id: string, text: string | undefined): void {
+    try {
+      ctx.ui.setStatus(id, text);
+    } catch {
+      try {
+        this.deps.logger.log(`${this.spec.name}: status update failed`);
+      } catch {}
+    }
+  }
+
+  /** Auto-clear a status-row marker on the host's managed timer. Best-effort:
+   *  a host without a working timer must never fail the tool call — the
+   *  analyzing row is still closed by execute's finally. */
+  private scheduleStatusClear(ctx: ExtensionCtx, id: string): void {
+    try {
+      const schedule = ctx.setTimeout ?? setTimeout;
+      const timer: unknown = schedule(() => this.status(ctx, id, undefined), STATUS_MARKER_MS);
+      // Host timers may return any handle shape; unref only when it exists.
+      if (timer && typeof timer === "object" && "unref" in timer && typeof timer.unref === "function") {
+        timer.unref();
+      }
+    } catch {
+      try {
+        this.deps.logger.log(`${this.spec.name}: status timer failed`);
       } catch {}
     }
   }
