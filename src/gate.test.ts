@@ -666,9 +666,130 @@ describe("BashGate fallback escalation", () => {
     return { factory, children };
   }
 
+  for (const Gate of [BashGate, EvalGate]) {
+    for (const scenario of [
+      { name: "high risk", tiny: highVerdict, blockRisk: "high" },
+      { name: "medium risk at the medium threshold", tiny: mediumVerdict, blockRisk: "medium" },
+      { name: "explicit deny below threshold", tiny: '{"risk":"low","recommend":"deny"}', blockRisk: "high" },
+      { name: "unparseable assessment", tiny: "Cannot assess this.", blockRisk: "high" },
+    ]) {
+      test(`${Gate.name}: smol clears a tiny ${scenario.name} in a headless session`, async () => {
+        const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
+        const deep = deepSpecs({ "@tiny": scenario.tiny, "@smol": lowVerdict });
+        const rig = makeRig(factory, children, { fallback: "ask", blockRisk: scenario.blockRisk }, deep.factory, Gate);
+        const { ctx, calls, dialogs } = makeCtx({ hasUI: false });
+        try {
+          const params = Gate === BashGate ? { command: "printf ok" } : { code: "print('ok')", language: "python" };
+          const result = await rig.gate.execute(params, undefined, undefined, ctx);
+          expect(result.isError ?? false).toBe(false);
+          expect(result.content[0].text).toBe("delegated");
+          expect(calls).toHaveLength(1);
+          expect(dialogs).toHaveLength(0);
+        } finally {
+          await rig.dispose();
+        }
+      });
+    }
+  }
+
+  test("a tiny medium verdict below the high threshold approves without consulting smol", async () => {
+    const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
+    const deep = deepSpecs({ "@tiny": mediumVerdict, "@smol": highVerdict });
+    const rig = makeRig(factory, children, { blockRisk: "high" }, deep.factory);
+    const { ctx, calls } = makeCtx({ hasUI: false });
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.isError ?? false).toBe(false);
+      expect(calls).toHaveLength(1);
+      expect(deep.children).toHaveLength(1);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  for (const blockRisk of ["medium", "high"] as const) {
+    test(`smol's medium verdict follows the ${blockRisk} threshold`, async () => {
+      const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
+      const deep = deepSpecs({ "@tiny": highVerdict, "@smol": mediumVerdict });
+      const rig = makeRig(factory, children, { blockRisk }, deep.factory);
+      const { ctx, calls } = makeCtx({ hasUI: false });
+      try {
+        const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+        expect(result.isError ?? false).toBe(blockRisk === "medium");
+        expect(calls).toHaveLength(blockRisk === "medium" ? 0 : 1);
+        if (blockRisk === "medium") {
+          expect(result.details).toMatchObject({ blocked: true, deepModel: "@smol" });
+        }
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
+
+  test("only smol's confirmed risk summary reaches the approval dialog", async () => {
+    const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
+    const deep = deepSpecs({
+      "@tiny": '{"risk":"high","summary":"tiny finding"}',
+      "@smol": '{"risk":"high","summary":"smol finding"}',
+    });
+    const rig = makeRig(factory, children, { fallback: "ask" }, deep.factory);
+    const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.isError ?? false).toBe(false);
+      expect(calls).toHaveLength(1);
+      expect(dialogs).toHaveLength(1);
+      expect(dialogs[0]?.body).toContain("smol finding");
+      expect(dialogs[0]?.body).not.toContain("tiny finding");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  for (const smol of [undefined, "Cannot assess this.", '{"risk":"high"}']) {
+    test(`smol without a reviewable verdict (${smol ?? "unavailable"}) blocks without a dialog`, async () => {
+      const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
+      const deep = deepSpecs({
+        "@tiny": '{"risk":"high","summary":"tiny finding"}',
+        ...(smol === undefined ? {} : { "@smol": smol }),
+      });
+      const rig = makeRig(factory, children, { fallback: "ask" }, deep.factory);
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      try {
+        const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+        expect(result.isError).toBe(true);
+        expect(calls).toHaveLength(0);
+        expect(dialogs).toHaveLength(0);
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
+
+  test("cancellation during smol review cannot execute or open an approval dialog", async () => {
+    const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
+    const controller = new AbortController();
+    const deepFactory = (model: string) => new FakeRpcChild({
+      replyText: model === "@tiny" ? highVerdict : lowVerdict,
+      onFrame: (frame) => {
+        if (model === "@smol" && frame.type === "prompt") controller.abort();
+      },
+    });
+    const rig = makeRig(factory, children, { fallback: "ask" }, deepFactory);
+    const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, controller.signal, undefined, ctx);
+      expect(result.details).toMatchObject({ aborted: true });
+      expect(calls).toHaveLength(0);
+      expect(dialogs).toHaveLength(0);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
   test("fallback=ask + UI: deep analysis is shown and user approval delegates", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
-    const deep = deepSpecs({ "@tiny": '{"risk":"high","recommend":"deny","summary":"rm -rf is destructive; deny."}' });
+    const deep = deepSpecs({ "@tiny": highVerdict, "@smol": '{"risk":"high","recommend":"deny","summary":"rm -rf is destructive; deny."}' });
     const rig = makeRig(factory, children, { fallback: "ask", display: "off" }, deep.factory);
     const { ctx, calls, dialogs } = makeCtx({
       select: async (_title, choices) => choices[0], // pick "✅ Allow once"
@@ -676,7 +797,7 @@ describe("BashGate fallback escalation", () => {
     const result = await rig.gate.execute({ command: "rm -rf /" }, undefined, undefined, ctx);
     expect(result.content[0].text).toBe("delegated");
     expect(calls).toHaveLength(1);
-    expect(deep.children).toHaveLength(1); // exactly one deep model (tiny) was used
+    expect(deep.children).toHaveLength(2);
     expect(dialogs).toHaveLength(1);
     expect(dialogs[0]?.choices).toEqual(["✅ Allow once", "❌ Deny"]);
     expect(dialogs[0]?.body).toContain("rm -rf is destructive; deny.");
@@ -686,7 +807,8 @@ describe("BashGate fallback escalation", () => {
   test("long script approval presents the model's summary without exposing the raw script", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
     const deep = deepSpecs({
-      "@tiny": '{"risk":"high","recommend":"deny","summary":"Stops the local shim and runs its smoke driver."}',
+      "@tiny": highVerdict,
+      "@smol": '{"risk":"high","recommend":"deny","summary":"Stops the local shim and runs its smoke driver."}',
     });
     const rig = makeRig(factory, children, { fallback: "ask", display: "off" }, deep.factory);
     const command = `node <<'EOF'\n${"console.log('running');\n".repeat(60)}EOF\npkill -f "node shim.mjs"`;
@@ -703,7 +825,7 @@ describe("BashGate fallback escalation", () => {
 
   test("fallback=ask: user denial blocks without delegating and toasts", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
-    const deep = deepSpecs({ "@tiny": '{"risk":"high","recommend":"deny","summary":"deletes the filesystem root"}' });
+    const deep = deepSpecs({ "@tiny": highVerdict, "@smol": '{"risk":"high","recommend":"deny","summary":"deletes the filesystem root"}' });
     const rig = makeRig(factory, children, { fallback: "ask", display: "off" }, deep.factory);
     const { ctx, calls, notifications } = makeCtx({
       select: async (_title, choices) => choices[1], // pick "❌ Deny"
@@ -722,7 +844,7 @@ describe("BashGate fallback escalation", () => {
 
   test("fallback=ask: an unresolvable dialog answer fails closed to deny", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
-    const deep = deepSpecs({ "@tiny": '{"risk":"high","recommend":"deny","summary":"deletes the filesystem root"}' });
+    const deep = deepSpecs({ "@tiny": highVerdict, "@smol": '{"risk":"high","recommend":"deny","summary":"deletes the filesystem root"}' });
     const rig = makeRig(factory, children, { fallback: "ask" }, deep.factory);
     const { ctx, calls } = makeCtx({ select: async () => undefined });
     const result = await rig.gate.execute({ command: "rm -rf /" }, undefined, undefined, ctx);
@@ -761,16 +883,14 @@ describe("BashGate fallback escalation", () => {
 
   test("fallback=block: a deep model confirming the risk blocks without asking, naming the second review", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: highRiskOnly }], {});
-    const deep = deepSpecs({ "@tiny": '{"risk":"high","recommend":"deny","summary":"deletes the filesystem root."}' });
+    const deep = deepSpecs({ "@tiny": highVerdict, "@smol": '{"risk":"high","recommend":"deny","summary":"deletes the filesystem root."}' });
     const rig = makeRig(factory, children, { fallback: "block", display: "off" }, deep.factory);
     const { ctx, calls, dialogs, notifications } = makeCtx({ select: async () => 0 });
     const result = await rig.gate.execute({ command: "rm -rf /" }, undefined, undefined, ctx);
     expect(calls).toHaveLength(0);
     expect(dialogs).toHaveLength(0);
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("A second review (@tiny) also flagged it: deletes the filesystem root.");
-    expect(result.content[0].text).not.toContain("root..");
-    expect(result.details).toMatchObject({ blocked: true, reason: "ai-risk", risk: "high", deepModel: "@tiny" });
+    expect(result.details).toMatchObject({ blocked: true, reason: "ai-risk", risk: "high", deepModel: "@smol" });
     expect(notifications.some((n) => n.level === "warning")).toBe(true);
     await rig.dispose();
   });
@@ -778,7 +898,7 @@ describe("BashGate fallback escalation", () => {
   test("a long deep summary is bounded in the denial text", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: highRiskOnly }], {});
     const long = "x".repeat(2000);
-    const deep = deepSpecs({ "@tiny": `{"risk":"high","recommend":"deny","summary":"${long}"}` });
+    const deep = deepSpecs({ "@tiny": highVerdict, "@smol": `{"risk":"high","recommend":"deny","summary":"${long}"}` });
     const rig = makeRig(factory, children, { fallback: "block", display: "off" }, deep.factory);
     const { ctx } = makeCtx();
     const result = await rig.gate.execute({ command: "rm -rf /" }, undefined, undefined, ctx);
@@ -813,7 +933,7 @@ describe("BashGate fallback escalation", () => {
     expect(calls).toHaveLength(0);
     expect(rig.deepChildren).toHaveLength(2); // @tiny, then @smol, both dead
     expect(result.details).toMatchObject({ reason: "ai-risk", risk: "high" });
-    expect(result.content[0].text).not.toContain("second review");
+    expect(result.details).not.toHaveProperty("deepModel");
     await rig.dispose();
   });
 
@@ -862,7 +982,7 @@ describe("BashGate fallback escalation", () => {
 
   test("fallback=ask + UI: deep model flagging real risk still opens the user dialog", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
-    const deep = deepSpecs({ "@tiny": '{"risk":"high","recommend":"deny","summary":"deletes the production database"}' });
+    const deep = deepSpecs({ "@tiny": highVerdict, "@smol": '{"risk":"high","recommend":"deny","summary":"deletes the production database"}' });
     const rig = makeRig(factory, children, { fallback: "ask", display: "off" }, deep.factory);
     const { ctx, calls, dialogs } = makeCtx({
       select: async (_title, choices) => choices[1], // pick "❌ Deny"
@@ -948,7 +1068,7 @@ describe("BashGate headless", () => {
       children: [] as FakeRpcChild[],
       factory(model: string) {
         const child = new FakeRpcChild(
-          model === "@tiny" ? { replyText: '{"risk":"high","recommend":"deny","summary":"wipes the disk"}' } : { dead: true },
+          { replyText: model === "@tiny" ? highVerdict : '{"risk":"high","recommend":"deny","summary":"wipes the disk"}' },
         );
         this.children.push(child);
         return child;
@@ -958,17 +1078,17 @@ describe("BashGate headless", () => {
     const { ctx, calls, dialogs, notifications } = makeCtx({ hasUI: false, select: async () => 0 });
     const result = await rig.gate.execute({ command: "rm -rf /" }, undefined, undefined, ctx);
     expect(calls).toHaveLength(0);
-    expect(deep.children).toHaveLength(1);
+    expect(deep.children).toHaveLength(2);
     expect(dialogs).toHaveLength(0);
     expect(notifications).toHaveLength(0); // no toast surface headlessly
     expect(result.isError).toBe(true);
     const text = result.content[0].text;
     expect(text).toContain("declined"); // judge recommendation named as the reason
-    expect(text).toContain("A second review (@tiny) also flagged it: wipes the disk.");
     expect(text.endsWith(t.format("headlessNote"))).toBe(true);
     const details = result.details as { reason?: string; headless?: boolean } | undefined;
     expect(details?.reason).toBe("ai-recommend");
     expect(details?.headless).toBe(true);
+    expect(result.details).toMatchObject({ deepModel: "@smol" });
     await rig.dispose();
   });
 

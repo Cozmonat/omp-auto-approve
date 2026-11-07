@@ -23,7 +23,8 @@ import * as child_process from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import { getConfigDir } from "./config";
+import { getConfigDir, type BlockRisk } from "./config";
+import { decide } from "./policy";
 import {
   emptyCompletionReason,
   enqueueSerialized,
@@ -58,9 +59,9 @@ export const JUDGE_DEEP_SYSTEM_PROMPT =
  *  per-plugin override — model selection has one source of truth. */
 export const JUDGE_MODEL = "@judge";
 
-/** Role chain for the deep-analysis pass and the silent-judge fallback:
- *  @tiny first, @smol when @tiny cannot produce output.  Host roles like
- *  the judge, resolved from the main OMP config. */
+/** Host role chain shared by deep review and the initial-assessment fallback.
+ *  Deep review escalates flagged or unusable assessments; the initial
+ *  fallback advances only until it obtains a parseable verdict. */
 export const DEEP_MODELS: readonly string[] = ["@tiny", "@smol"];
 
 const CONTEXT_FILE_NAMES = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "copilot-instructions.md"];
@@ -1150,23 +1151,20 @@ export class JudgeInvoker {
 export interface DeepAnalysis {
   /** The deep model's reply: a JSON verdict when well-formed, prose otherwise. */
   text: string;
-  /** The model that produced it (deepModel or its @smol fallback). */
+  /** The review tier that produced the final assessment. */
   model: string;
   /** Parsed verdict, or null when the reply carried no usable one. */
   verdict: JudgeVerdict | null;
 }
 
-/** Run the deep-analysis pass on the given invoker: the first role of
- *  DEEP_MODELS (@tiny), then @smol when it cannot produce text. Returns
- *  null when no candidate yields text; callers fail closed without a
- *  review summary. The result carries the parsed verdict so callers can
- *  auto-approve a command the deep model clears or ask a human when it
- *  flags a risk with a summary. `opts.script` carries referenced script
- *  contents built once and reused by every candidate model. */
+/** Review with @tiny, escalating to @smol unless @tiny clears the subject
+ *  under the configured threshold. Only the final tier's assessment may
+ *  authorize a dialog; if it cannot answer, return null and fail closed.
+ *  Every tier independently reviews the same full subject and context. */
 export async function runDeepAnalysis(
   invoker: JudgeInvoker,
   command: string,
-  opts: { cwd?: string; context?: string; script?: string; timeoutMs: number; signal?: AbortSignal; subject?: SubjectInfo },
+  opts: { cwd?: string; context?: string; script?: string; timeoutMs: number; blockRisk: BlockRisk; signal?: AbortSignal; subject?: SubjectInfo },
   logger?: LoggerLike,
 ): Promise<DeepAnalysis | null> {
   const prompt = buildDeepPrompt(command, opts.cwd, opts.context, opts.script, opts.subject);
@@ -1181,7 +1179,13 @@ export async function runDeepAnalysis(
     }
     if (outcome && outcome.kind === "text" && outcome.text.trim()) {
       const text = outcome.text.trim();
-      return { text, model, verdict: parseJudgeVerdict(text) };
+      const verdict = parseJudgeVerdict(text);
+      const decision = decide(verdict, opts.blockRisk);
+      if (decision.verdict === "allow" || model === DEEP_MODELS.at(-1)) {
+        return { text, model, verdict };
+      }
+      logger?.log(`deep: ${model} did not clear the subject (${decision.reason}); escalating`);
+      continue;
     }
     logger?.log(
       `deep: ${model} unavailable (${outcome ? (outcome.kind === "error" ? `error:${outcome.category}` : outcome.kind) : "null"})`,

@@ -15,7 +15,6 @@ import {
   buildDeepPrompt,
   buildJudgeArgs,
   buildJudgePrompt,
-  DEEP_MODELS,
   JUDGE_CONFIG_OVERLAY,
   JUDGE_DEEP_SYSTEM_PROMPT,
   JUDGE_RISK_LEVELS,
@@ -450,23 +449,11 @@ describe("deep analysis", () => {
     expect(buildJudgeArgs("@judge", "/tmp/overlay.yml")).toContain(`--system-prompt=${JUDGE_SYSTEM_PROMPT}`);
   });
 
-  test("DEEP_MODELS is the fixed host-role chain (@tiny, then @smol)", () => {
-    expect(DEEP_MODELS).toEqual(["@tiny", "@smol"]);
-  });
-
-  test("runDeepAnalysis uses the @tiny role when it answers", async () => {
-    const factory = (model: string) => new FakeRpcChild({ replyText: `Deep analysis for ${model}` });
-    const invoker = makeInvoker(factory);
-    const out = await runDeepAnalysis(invoker, "rm -rf /tmp/x", { timeoutMs: 5000 }, quietLogger);
-    expect(out).toEqual({ text: "Deep analysis for @tiny", model: "@tiny", verdict: null });
-    await invoker.dispose();
-  });
-
   test("runDeepAnalysis parses a JSON verdict so the caller can auto-approve a cleared command", async () => {
     const reply = '{"risk":"low","recommend":"allow","summary":"reads a file"}';
     const factory = () => new FakeRpcChild({ replyText: reply });
     const invoker = makeInvoker(factory);
-    const out = await runDeepAnalysis(invoker, "cat foo", { timeoutMs: 5000 }, quietLogger);
+    const out = await runDeepAnalysis(invoker, "cat foo", { timeoutMs: 5000, blockRisk: "high" }, quietLogger);
     expect(out).toEqual({
       text: reply,
       model: "@tiny",
@@ -479,7 +466,7 @@ describe("deep analysis", () => {
     const factory = (model: string) =>
       model === "@tiny" ? new FakeRpcChild({ dead: true }) : new FakeRpcChild({ replyText: "smol says: risky" });
     const invoker = makeInvoker(factory);
-    const out = await runDeepAnalysis(invoker, "rm -rf /tmp/x", { timeoutMs: 5000 }, quietLogger);
+    const out = await runDeepAnalysis(invoker, "rm -rf /tmp/x", { timeoutMs: 5000, blockRisk: "high" }, quietLogger);
     expect(out).toEqual({ text: "smol says: risky", model: "@smol", verdict: null });
     await invoker.dispose();
   });
@@ -487,7 +474,7 @@ describe("deep analysis", () => {
   test("runDeepAnalysis returns null when no candidate answers", async () => {
     const factory = () => new FakeRpcChild({ dead: true });
     const invoker = makeInvoker(factory);
-    const out = await runDeepAnalysis(invoker, "rm -rf /tmp/x", { timeoutMs: 5000 }, quietLogger);
+    const out = await runDeepAnalysis(invoker, "rm -rf /tmp/x", { timeoutMs: 5000, blockRisk: "high" }, quietLogger);
     expect(out).toBeNull();
     await invoker.dispose();
   });

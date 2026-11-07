@@ -11,15 +11,15 @@
  * chain re-running the judge's chat prompt, keeping a lane warning.  Below
  * the threshold the call delegates to the native tool via ctx.invokeTool
  * (inheriting shell path resolution, env hardening, PTY and output
- * truncation for bash; in-process execution for eval).  Above the
- * threshold a deep-analysis model (tiny, then smol) re-analyzes the
- * subject in every session and under every fallback: a cleared subject is
- * auto-approved; a confirmed risk blocks (fallback=block, or any headless
- * session) or is reviewed by the user in a dialog (fallback=ask with a
- * UI).  Headless sessions never prompt, and the denial text tells the
- * model why (judge declined / risk rating, plus the second review's
- * finding / judge unavailable, and a headless note) so it can choose a
- * safer alternative.
+ * truncation for bash; in-process execution for eval).  At or above the
+ * threshold a deep-analysis model re-analyzes the subject in every session
+ * and under every fallback: @tiny escalates to @smol unless it clears the
+ * subject. A clear from either tier auto-approves; a final confirmed risk
+ * blocks (fallback=block, or any headless session) or is reviewed by the user
+ * in a dialog (fallback=ask with a UI). Headless sessions never prompt;
+ * the denial text tells the model why (judge declined / risk rating, plus
+ * the final review's finding / judge unavailable, and a headless note)
+ * so it can choose a safer alternative.
  *
  * Surfaces per display setting: marker = transient status-row feedback
  * (the "analyzing" status, then the approval marker, auto-cleared),
@@ -431,9 +431,9 @@ export class ToolGate {
       return this.delegate(params, signal, onUpdate, ctx);
     }
 
-    // A real first-pass risk verdict receives a deep review. A deep clear
-    // auto-approves; a deep flag can be shown to the user under fallback=ask.
-    // Missing analysis cannot produce an approvable dialog.
+    // A real first-pass risk verdict receives threshold-aware tiered review.
+    // Either tier can clear it; only the final tier's risk assessment may
+    // reach a dialog. Missing analysis cannot produce an approvable dialog.
     const canAsk = cfg.fallback === "ask" && ctx.hasUI;
     const deepEscalation = outcome.kind === "verdict";
     if (outcome.kind !== "verdict") {
@@ -445,7 +445,7 @@ export class ToolGate {
       deep = await runDeepAnalysis(
         deepInvoker,
         subject,
-        { cwd: execCwd, context: contextSection, script: scriptSection, timeoutMs: cfg.timeoutMs, signal, subject: subjectInfo },
+        { cwd: execCwd, context: contextSection, script: scriptSection, timeoutMs: cfg.timeoutMs, blockRisk: cfg.blockRisk, signal, subject: subjectInfo },
         logger,
       );
       if (signal?.aborted) {
