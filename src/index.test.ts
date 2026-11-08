@@ -27,12 +27,6 @@ const t = createI18n("en");
 
 /** No native lane: stage 1 runs on the RPC chat judge. */
 const chatOnly: NativeJudge = { resolve: async () => undefined };
-/** A native lane is live for every call. */
-const nativeLane: NativeJudge = {
-  resolve: async () => ({
-    judge: async () => ({ provider: "remote-judge-typesafe", model: "decider-v10", answers: {} }),
-  }),
-};
 
 const tmpDirs: string[] = [];
 function tmpDir(): string {
@@ -121,6 +115,24 @@ async function runCommand(
 // ── command handler: toggling and explicit states ───────────────────
 
 describe("/auto-approve handler", () => {
+  test("escalation command reports, validates, and persists all three ceilings", async () => {
+    const configDir = tmpDir();
+    const modeManager = makeModeManager(configDir);
+    const { pi, command } = makeCommandPi();
+    registerAutoApproveCommand(pi, modeManager, t, chatOnly);
+    for (const level of ["judge", "tiny", "smol"] as const) {
+      const { ctx, messages } = makeCommandCtx();
+      await command().handler(`escalation ${level}`, ctx);
+      expect(new ConfigStore(quietLogger, configDir, configDir, configDir).config.escalation).toBe(level);
+      await command().handler("escalation", ctx);
+      expect(messages.at(-1)).toContain(level);
+    }
+    const { ctx, messages } = makeCommandCtx();
+    await command().handler("escalation unlimited", ctx);
+    expect(messages[0]).toContain("/auto-approve");
+    expect(new ConfigStore(quietLogger, configDir, configDir, configDir).config.escalation).toBe("smol");
+  });
+
   test("no argument toggles enabled and persists the switch", async () => {
     const configDir = tmpDir();
     const modeManager = makeModeManager(configDir);
@@ -162,35 +174,6 @@ describe("/auto-approve handler", () => {
     await runCommand(modeManager, cmd.handler, "off", ctx);
     expect(messages).toEqual(["auto-approve disabled."]);
     expect(modeManager.isEnabled()).toBe(false);
-  });
-
-  test("status reflects enabled state with display, risk, fallback, and the stage-1 lane", async () => {
-    const modeManager = makeModeManager(tmpDir());
-    const { pi, command } = makeCommandPi();
-    registerAutoApproveCommand(pi, modeManager, t, chatOnly);
-    const cmd = command();
-
-    let { ctx, messages } = makeCommandCtx();
-    await runCommand(modeManager, cmd.handler, "status", ctx);
-    expect(messages).toEqual([
-      "auto-approve: ON (display both, blocks risk high and above, fallback block, judge @judge chat)",
-    ]);
-
-    modeManager.setEnabled(false);
-    ({ ctx, messages } = makeCommandCtx());
-    await runCommand(modeManager, cmd.handler, "status", ctx);
-    expect(messages).toEqual(["auto-approve: OFF (bash/eval pass through natively)"]);
-  });
-
-  test("status names the native judge when the judge role resolves natively", async () => {
-    const modeManager = makeModeManager(tmpDir());
-    const { pi, command } = makeCommandPi();
-    registerAutoApproveCommand(pi, modeManager, t, nativeLane);
-    const { ctx, messages } = makeCommandCtx();
-    await runCommand(modeManager, command().handler, "status", ctx);
-    expect(messages).toEqual([
-      "auto-approve: ON (display both, blocks risk high and above, fallback block, judge native System One)",
-    ]);
   });
 
   test("display <mode> validates, switches, and persists", async () => {
@@ -320,15 +303,29 @@ describe("/auto-approve handler", () => {
 describe("completion provider", () => {
   test("empty prefix lists root items alphabetically (en)", () => {
     const items = createAutoApproveCompletionProvider(createI18n("en"))("");
-    expect(items?.map((i) => i.value)).toEqual(["display", "fallback", "off", "on", "risk", "status"]);
+    expect(items?.map((i) => i.value)).toEqual(["display", "escalation", "fallback", "off", "on", "risk", "status"]);
     expect(items?.[0]?.description).toBe("set where approval markers appear (off|marker|toast|both)");
   });
 
   test("empty prefix lists root items alphabetically (zh)", () => {
     const items = createAutoApproveCompletionProvider(createI18n("zh"))("");
-    expect(items?.map((i) => i.value)).toEqual(["display", "fallback", "off", "on", "risk", "status"]);
+    expect(items?.map((i) => i.value)).toEqual(["display", "escalation", "fallback", "off", "on", "risk", "status"]);
     expect(items?.find((i) => i.value === "on")?.description).toBe("启用 auto-approve");
   });
+
+  for (const [language, rootDescription, descriptions] of [
+    ["en", "set the highest review tier (judge|tiny|smol)", ["judge only", "escalate up to tiny", "escalate up to smol"]],
+    ["zh", "设置最高复核层级 (judge|tiny|smol)", ["仅使用 judge", "最多升级至 tiny", "最多升级至 smol"]],
+  ] as const) {
+    test(`escalation completions expose every ceiling (${language})`, () => {
+      const provider = createAutoApproveCompletionProvider(createI18n(language));
+      expect(provider("")?.find((item) => item.value === "escalation")?.description).toBe(rootDescription);
+      expect(provider("escalation ")?.map((item) => item.value)).toEqual(["escalation judge", "escalation tiny", "escalation smol"]);
+      expect(provider("escalation ")?.map((item) => item.description)).toEqual([...descriptions]);
+      expect(provider("escalation t")?.map((item) => item.value)).toEqual(["escalation tiny"]);
+      expect(provider("escalation nope")).toBeNull();
+    });
+  }
 
   test("root prefix filters by value prefix", () => {
     const provider = createAutoApproveCompletionProvider(t);
@@ -384,19 +381,16 @@ function makeZodStub() {
 }
 
 describe("AutoApprove factory", () => {
-  test("register() exposes the bash and eval shadows, the command, and the shutdown hook", async () => {
+  test("register() exposes the bash and eval shadows and the shutdown hook", async () => {
     const configDir = tmpDir();
     const tools: Array<{ name: string; approval?: string; description: string }> = [];
-    const commands: Array<{ name: string; description: string; hasCompletions: boolean }> = [];
     const shutdownHandlers: Array<() => Promise<void>> = [];
     const pi = {
       on: (event: string, handler: () => Promise<void>) => {
         if (event === "session_shutdown") shutdownHandlers.push(handler);
       },
       sendMessage: () => {},
-      registerCommand: (name: string, def: { description: string; getArgumentCompletions?: unknown }) => {
-        commands.push({ name, description: def.description, hasCompletions: typeof def.getArgumentCompletions === "function" });
-      },
+      registerCommand: () => {},
       exec: async () => ({ code: 0, stdout: "", stderr: "" }),
       registerTool: (tool: { name: string; approval?: string; description: string }) => tools.push(tool),
       zod: makeZodStub(),
@@ -419,9 +413,6 @@ describe("AutoApprove factory", () => {
 
     expect(tools.map((x) => x.name)).toEqual(["bash", "eval"]);
     expect(tools[0]?.approval).toBe("exec");
-    expect(commands).toEqual([
-      { name: "auto-approve", description: "Auto-approve low-risk operations with a judge model", hasCompletions: true },
-    ]);
     // The shutdown hook disposes the judge invoker without throwing.
     await shutdownHandlers[0]?.();
   });

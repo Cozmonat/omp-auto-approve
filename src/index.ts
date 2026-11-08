@@ -20,7 +20,7 @@ import { ConfigStore } from "./config";
 import { HostResolver, type HostLaunchSpec } from "./host";
 import { JudgeInvoker, makeDeepChildFactory } from "./judge";
 import { HostNativeJudge, type NativeJudge } from "./native-judge";
-import { ModeManager, DISPLAY_VALUES, BLOCK_RISK_VALUES, FALLBACK_VALUES } from "./mode-manager";
+import { ModeManager, DISPLAY_VALUES, BLOCK_RISK_VALUES, FALLBACK_VALUES, ESCALATION_VALUES } from "./mode-manager";
 import { BashGate, EvalGate, type ToolGate } from "./gate";
 import { SessionContextGatherer } from "./context";
 
@@ -83,6 +83,7 @@ export function createAutoApproveCompletionProvider(
 ): (argumentPrefix: string) => AutocompleteItem[] | null {
   const commandCompletions: readonly AutocompleteItem[] = [
     { value: "display", label: "display", description: t.format("cmdDisplayDescription") },
+    { value: "escalation", label: "escalation", description: t.format("cmdEscalationDescription") },
     { value: "fallback", label: "fallback", description: t.format("cmdFallbackDescription") },
     { value: "off", label: "off", description: t.format("cmdOffDescription") },
     { value: "on", label: "on", description: t.format("cmdOnDescription") },
@@ -103,12 +104,22 @@ export function createAutoApproveCompletionProvider(
     { value: "fallback ask", label: "ask", description: t.format("cmdFallbackAskDescription") },
     { value: "fallback block", label: "block", description: t.format("cmdFallbackBlockDescription") },
   ];
+  const escalationCompletions: readonly AutocompleteItem[] = [
+    { value: "escalation judge", label: "judge", description: t.format("cmdEscalationJudgeDescription") },
+    { value: "escalation tiny", label: "tiny", description: t.format("cmdEscalationTinyDescription") },
+    { value: "escalation smol", label: "smol", description: t.format("cmdEscalationSmolDescription") },
+  ];
 
   return (argumentPrefix: string): AutocompleteItem[] | null => {
     const normalized = argumentPrefix.trimStart().toLowerCase();
     if (normalized.startsWith("display ")) {
       const prefix = normalized.slice("display ".length).trimStart();
       const matches = displayCompletions.filter((item) => item.label.startsWith(prefix));
+      return matches.length > 0 ? matches : null;
+    }
+    if (normalized.startsWith("escalation ")) {
+      const prefix = normalized.slice("escalation ".length).trimStart();
+      const matches = escalationCompletions.filter((item) => item.label.startsWith(prefix));
       return matches.length > 0 ? matches : null;
     }
     if (normalized.startsWith("fallback ")) {
@@ -132,7 +143,7 @@ export function createAutoApproveCompletionProvider(
 async function statusText(modeManager: ModeManager, t: I18n, nativeJudge: NativeJudge, ctx: ExtensionCtx): Promise<string> {
   if (!modeManager.isEnabled()) return t.format("statusDisabled");
   const lane = (await nativeJudge.resolve(ctx)) ? t.format("statusJudgeNative") : t.format("statusJudgeChat");
-  return t.format("statusEnabled", modeManager.getDisplay(), modeManager.getBlockRisk(), modeManager.getFallback(), lane);
+  return t.format("statusEnabled", modeManager.getDisplay(), modeManager.getBlockRisk(), modeManager.getFallback(), lane, modeManager.getEscalation());
 }
 
 /** Register the /auto-approve slash command. */
@@ -189,6 +200,16 @@ export function registerAutoApproveCommand(
         }
         modeManager.setFallback(value);
         showCommandResult(ctx, t.format("fallbackSwitched", value));
+      } else if (arg === "escalation") {
+        showCommandResult(ctx, t.format("escalationStatus", modeManager.getEscalation()));
+      } else if (arg.startsWith("escalation ")) {
+        const value = arg.slice("escalation ".length).trim();
+        if (!(ESCALATION_VALUES as readonly string[]).includes(value)) {
+          showCommandResult(ctx, t.format("help"));
+          return;
+        }
+        modeManager.setEscalation(value);
+        showCommandResult(ctx, t.format("escalationSwitched", value));
       } else {
         showCommandResult(ctx, t.format("help"));
       }

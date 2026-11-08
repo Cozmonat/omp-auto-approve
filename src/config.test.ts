@@ -43,6 +43,21 @@ describe("defaults", () => {
 });
 
 describe("file parsing", () => {
+  for (const [input, expected] of [
+    ["judge", "judge"], ["tiny", "tiny"], ["smol", "smol"],
+    ["invalid", "smol"], [null, "smol"], [undefined, "smol"],
+  ] as const) {
+    test(`escalation file value ${String(input)} resolves to ${expected}`, () => {
+      const env = isolatedHome();
+      try {
+        fs.writeFileSync(path.join(env.agent, "auto-approve.json"), JSON.stringify({ escalation: input }));
+        expect(new ConfigStore(undefined, env.agent, env.home, env.cwd).config.escalation).toBe(expected);
+      } finally {
+        env.cleanup();
+      }
+    });
+  }
+
   test("valid enum values load; invalid values fall back to defaults", () => {
     const env = isolatedHome();
     try {
@@ -160,6 +175,35 @@ describe("displaySurfaces", () => {
 });
 
 describe("host plugin settings", () => {
+  test("escalation host precedence and live changes preserve runtime choices until the host value changes", () => {
+    const env = isolatedHome();
+    try {
+      fs.writeFileSync(path.join(env.agent, "auto-approve.json"), JSON.stringify({ escalation: "judge" }));
+      const pluginsDir = path.join(env.home, ".omp", "plugins");
+      fs.mkdirSync(pluginsDir, { recursive: true });
+      const hostFile = path.join(pluginsDir, "omp-plugins.lock.json");
+      fs.writeFileSync(hostFile, JSON.stringify({ settings: { "auto-approve": { escalation: "tiny" } } }));
+      const projectDir = path.join(env.cwd, ".omp");
+      fs.mkdirSync(projectDir, { recursive: true });
+      const overrideFile = path.join(projectDir, "plugin-overrides.json");
+      fs.writeFileSync(overrideFile, JSON.stringify({ settings: { "auto-approve": { escalation: "smol" } } }));
+      const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
+      expect(store.config.escalation).toBe("smol");
+      store.update({ escalation: "judge" });
+      store.persist();
+      expect(store.config.escalation).toBe("judge");
+      fs.writeFileSync(overrideFile, JSON.stringify({ settings: { "auto-approve": { escalation: "tiny" } } }));
+      expect(store.config.escalation).toBe("tiny");
+      fs.unlinkSync(overrideFile);
+      fs.writeFileSync(hostFile, JSON.stringify({ settings: { "auto-approve": { escalation: "smol" } } }));
+      expect(store.config.escalation).toBe("smol");
+      fs.unlinkSync(hostFile);
+      expect(store.config.escalation).toBe("judge");
+    } finally {
+      env.cleanup();
+    }
+  });
+
   test("project overrides win over the user lockfile, which wins over the config file", () => {
     const env = isolatedHome();
     try {
@@ -403,13 +447,14 @@ describe("package.json settings schema parity", () => {
     expect(schemaKeys).toEqual([...HOST_SETTING_KEYS].sort());
     for (const key of Object.keys(settings)) {
       const spec = settings[key as "enabled"];
-      const runtimeDefault = (DEFAULT_CONFIG[key as "enabled" | "display" | "blockRisk" | "fallback"]) as string | boolean;
+      const runtimeDefault = DEFAULT_CONFIG[key as keyof typeof DEFAULT_CONFIG];
       expect(spec?.default).toBe(runtimeDefault);
     }
     // Enum specs must list exactly the values the merge accepts.
     expect(settings.display?.values).toEqual(["off", "marker", "toast", "both"]);
     expect(settings.blockRisk?.values).toEqual(["medium", "high"]);
     expect(settings.fallback?.values).toEqual(["ask", "block"]);
+    expect(settings.escalation?.values).toEqual(["judge", "tiny", "smol"]);
     expect(settings.enabled?.type).toBe("boolean");
   });
 });

@@ -453,7 +453,7 @@ describe("deep analysis", () => {
     const reply = '{"risk":"low","recommend":"allow","summary":"reads a file"}';
     const factory = () => new FakeRpcChild({ replyText: reply });
     const invoker = makeInvoker(factory);
-    const out = await runDeepAnalysis(invoker, "cat foo", { timeoutMs: 5000, blockRisk: "high" }, quietLogger);
+    const out = await runDeepAnalysis(invoker, "cat foo", { timeoutMs: 5000, blockRisk: "high", escalation: "smol" }, quietLogger);
     expect(out).toEqual({
       text: reply,
       model: "@tiny",
@@ -466,7 +466,7 @@ describe("deep analysis", () => {
     const factory = (model: string) =>
       model === "@tiny" ? new FakeRpcChild({ dead: true }) : new FakeRpcChild({ replyText: "smol says: risky" });
     const invoker = makeInvoker(factory);
-    const out = await runDeepAnalysis(invoker, "rm -rf /tmp/x", { timeoutMs: 5000, blockRisk: "high" }, quietLogger);
+    const out = await runDeepAnalysis(invoker, "rm -rf /tmp/x", { timeoutMs: 5000, blockRisk: "high", escalation: "smol" }, quietLogger);
     expect(out).toEqual({ text: "smol says: risky", model: "@smol", verdict: null });
     await invoker.dispose();
   });
@@ -474,7 +474,7 @@ describe("deep analysis", () => {
   test("runDeepAnalysis returns null when no candidate answers", async () => {
     const factory = () => new FakeRpcChild({ dead: true });
     const invoker = makeInvoker(factory);
-    const out = await runDeepAnalysis(invoker, "rm -rf /tmp/x", { timeoutMs: 5000, blockRisk: "high" }, quietLogger);
+    const out = await runDeepAnalysis(invoker, "rm -rf /tmp/x", { timeoutMs: 5000, blockRisk: "high", escalation: "smol" }, quietLogger);
     expect(out).toBeNull();
     await invoker.dispose();
   });

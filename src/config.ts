@@ -20,6 +20,8 @@ export type DisplayMode = "off" | "marker" | "toast" | "both";
 export type BlockRisk = "medium" | "high";
 /** Policy for crossed risk thresholds and unusable verdicts. */
 export type FallbackMode = "ask" | "block";
+/** Highest model tier permitted for assessment and escalation. */
+export type EscalationLevel = "judge" | "tiny" | "smol";
 
 export interface AutoApproveConfig {
   /** Master switch. false = pass-through to the native bash tool. */
@@ -33,6 +35,8 @@ export interface AutoApproveConfig {
    *  when the full subject was assessed and a summary exists (otherwise
    *  blocks); "block" denies without asking (fail-closed default). */
   fallback: FallbackMode;
+  /** Highest permitted review tier. Default smol preserves full escalation. */
+  escalation: EscalationLevel;
   /** Per-assessment window in ms. 0 = no timeout. Default 30s. */
   timeoutMs: number;
   /** Idle lifetime of the persistent judge child, in ms.
@@ -55,6 +59,7 @@ export const DEFAULT_CONFIG: AutoApproveConfig = {
   display: "both",
   blockRisk: "high",
   fallback: "block",
+  escalation: "smol",
   timeoutMs: 30_000,
   idleMs: 600_000,
   contextMaxChars: 3_000,
@@ -75,6 +80,8 @@ export function mergeConfig(user: unknown): AutoApproveConfig {
         : DEFAULT_CONFIG.display,
     blockRisk: u.blockRisk === "medium" ? "medium" : DEFAULT_CONFIG.blockRisk,
     fallback: u.fallback === "ask" || u.fallback === "block" ? u.fallback : DEFAULT_CONFIG.fallback,
+    escalation: u.escalation === "judge" || u.escalation === "tiny" || u.escalation === "smol"
+      ? u.escalation : DEFAULT_CONFIG.escalation,
     timeoutMs: typeof u.timeoutMs === "number" && u.timeoutMs >= 0 ? u.timeoutMs : DEFAULT_CONFIG.timeoutMs,
     idleMs: typeof u.idleMs === "number" && u.idleMs >= 0 ? u.idleMs : DEFAULT_CONFIG.idleMs,
     contextMaxChars:
@@ -94,7 +101,7 @@ const OMP_PLUGIN_NAME = "auto-approve";
 
 /** Setting keys this plugin honors from OMP's plugin-settings stores.
  *  Must stay in sync with the `omp.settings` schema in package.json. */
-export const HOST_SETTING_KEYS: readonly string[] = ["enabled", "display", "blockRisk", "fallback"];
+export const HOST_SETTING_KEYS: readonly string[] = ["enabled", "display", "blockRisk", "fallback", "escalation"];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -170,6 +177,10 @@ function applyHostSettings(
     config.fallback = host.fallback;
     applied.push("fallback");
   }
+  if (host.escalation === "judge" || host.escalation === "tiny" || host.escalation === "smol") {
+    config.escalation = host.escalation;
+    applied.push("escalation");
+  }
   if (applied.length > 0) logger?.log(`host plugin settings applied: ${applied.join(", ")}`);
   return config;
 }
@@ -200,7 +211,7 @@ export function getConfigDir(): string {
 
 /** Keys that may be changed at runtime (written back to disk on persist). */
 const PERSISTABLE_KEYS: readonly (keyof AutoApproveConfig)[] = [
-  "enabled", "display", "blockRisk", "fallback",
+  "enabled", "display", "blockRisk", "fallback", "escalation",
 ];
 
 /**

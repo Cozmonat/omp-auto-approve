@@ -666,6 +666,124 @@ describe("BashGate fallback escalation", () => {
     return { factory, children };
   }
 
+  for (const hasUI of [false, true]) {
+    test(`judge escalation cap applies fallback without consulting another model (UI=${hasUI})`, async () => {
+      const { factory, children } = fakeChildFactory([
+        { replyText: '{"risk":"high","summary":"judge finding"}' },
+      ], {});
+      const deep = deepSpecs({ "@tiny": lowVerdict, "@smol": lowVerdict });
+      const rig = makeRig(factory, children, { escalation: "judge", fallback: "ask" }, deep.factory);
+      const { ctx, calls, dialogs } = makeCtx({ hasUI, select: async () => 0 });
+      try {
+        const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+        expect(result.isError ?? false).toBe(!hasUI);
+        expect(calls).toHaveLength(hasUI ? 1 : 0);
+        expect(dialogs).toHaveLength(hasUI ? 1 : 0);
+        if (hasUI) expect(dialogs[0]?.body).toContain("judge finding");
+        expect(deep.children).toHaveLength(0);
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
+
+  test("judge escalation cap fails closed when judge is silent without invoking fallback models", async () => {
+    const models: string[] = [];
+    const factory = (model: string) => {
+      models.push(model);
+      return new FakeRpcChild({ replyText: model === "@judge" ? null : lowVerdict });
+    };
+    const rig = makeRig(factory, [], { escalation: "judge", fallback: "ask" });
+    const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.isError).toBe(true);
+      expect(calls).toHaveLength(0);
+      expect(dialogs).toHaveLength(0);
+      expect(models).toEqual(["@judge"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  for (const Gate of [BashGate, EvalGate]) {
+    test(`${Gate.name}: tiny escalation cap blocks until switched to smol`, async () => {
+      const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
+      const deep = deepSpecs({ "@tiny": highVerdict, "@smol": lowVerdict });
+      const rig = makeRig(factory, children, { escalation: "tiny", fallback: "ask" }, deep.factory, Gate);
+      const { ctx, calls, dialogs } = makeCtx({ hasUI: false });
+      const params = Gate === BashGate ? { command: "printf ok" } : { code: "print('ok')", language: "python" };
+      try {
+        const blocked = await rig.gate.execute(params, undefined, undefined, ctx);
+        expect(blocked.isError).toBe(true);
+        expect(calls).toHaveLength(0);
+        expect(blocked.details).toMatchObject({ deepModel: "@tiny", executed: false });
+        rig.store.update({ escalation: "smol" });
+        const cleared = await rig.gate.execute(params, undefined, undefined, ctx);
+        expect(cleared.isError ?? false).toBe(false);
+        expect(calls).toHaveLength(1);
+        expect(dialogs).toHaveLength(0);
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
+
+  test("tiny escalation cap uses tiny's flagged summary for interactive confirmation", async () => {
+    const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
+    const deep = deepSpecs({
+      "@tiny": '{"risk":"high","summary":"tiny finding"}',
+      "@smol": lowVerdict,
+    });
+    const rig = makeRig(factory, children, { escalation: "tiny", fallback: "ask" }, deep.factory);
+    const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+    try {
+      await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(dialogs).toHaveLength(1);
+      expect(dialogs[0]?.body).toContain("tiny finding");
+      expect(calls).toHaveLength(1);
+      expect(deep.children).toHaveLength(1);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  for (const tiny of [undefined, "Cannot assess this."]) {
+    test(`tiny escalation cap fails closed for ${tiny ?? "unavailable tiny"}`, async () => {
+      const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
+      const deep = deepSpecs({ ...(tiny === undefined ? {} : { "@tiny": tiny }), "@smol": lowVerdict });
+      const rig = makeRig(factory, children, { escalation: "tiny", fallback: "ask" }, deep.factory);
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      try {
+        const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+        expect(result.isError).toBe(true);
+        expect(calls).toHaveLength(0);
+        expect(dialogs).toHaveLength(0);
+        expect(deep.children).toHaveLength(1);
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
+
+  test("tiny escalation cap also prevents smol fallback after a silent judge", async () => {
+    const models: string[] = [];
+    const factory = (model: string) => {
+      models.push(model);
+      return new FakeRpcChild(model === "@judge" ? { replyText: null } : model === "@tiny" ? { dead: true } : { replyText: lowVerdict });
+    };
+    const rig = makeRig(factory, [], { escalation: "tiny" });
+    const { ctx, calls } = makeCtx({ hasUI: false });
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.isError).toBe(true);
+      expect(calls).toHaveLength(0);
+      expect(models).toEqual(["@judge", "@tiny"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
   for (const Gate of [BashGate, EvalGate]) {
     for (const scenario of [
       { name: "high risk", tiny: highVerdict, blockRisk: "high" },
@@ -1381,6 +1499,31 @@ describe("native judge tier", () => {
   const failing: NativeLane["judge"] = async () => {
     throw new Error("judgment: every judge candidate failed: HTTP 503");
   };
+
+  for (const [escalation, expectedModels, allowed] of [
+    ["judge", [], false],
+    ["tiny", ["@tiny"], false],
+    ["smol", ["@tiny", "@smol"], true],
+  ] as const) {
+    test(`native judge failure honors the ${escalation} ceiling`, async () => {
+      const models: string[] = [];
+      const factory = (model: string) => {
+        models.push(model);
+        return new FakeRpcChild(model === "@smol" ? { replyText: lowVerdict } : { dead: true });
+      };
+      const { native } = nativeJudge(failing);
+      const rig = makeRig(factory, [], { escalation }, undefined, BashGate, native);
+      const { ctx, calls } = makeCtx({ hasUI: false });
+      try {
+        const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+        expect(result.isError ?? false).toBe(!allowed);
+        expect(calls).toHaveLength(allowed ? 1 : 0);
+        expect(models).toEqual([...expectedModels]);
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
 
   test("a native low-risk verdict approves without spawning the chat judge", async () => {
     const rpc = recordingFactory({ replyText: lowVerdict });

@@ -62,6 +62,12 @@ interface Dictionary {
   cmdFallbackBlockDescription: string;
   fallbackStatus: string;
   fallbackSwitched: string;
+  cmdEscalationDescription: string;
+  cmdEscalationJudgeDescription: string;
+  cmdEscalationTinyDescription: string;
+  cmdEscalationSmolDescription: string;
+  escalationStatus: string;
+  escalationSwitched: string;
   displayStatus: string;
   riskStatus: string;
   confirmTitle: string;
@@ -75,7 +81,7 @@ const EN: Dictionary = {
   help: [
     "auto-approve — judge-model auto-approval for bash and eval",
     "",
-    "usage: /auto-approve [on|off|status|display <off|marker|toast|both>|risk <medium|high>|fallback <ask|block>]",
+    "usage: /auto-approve [on|off|status|display <off|marker|toast|both>|risk <medium|high>|fallback <ask|block>|escalation <judge|tiny|smol>]",
     "",
     "  (no argument)         toggle enabled and show current settings",
     "  on | off              enable / disable (persisted)",
@@ -85,9 +91,11 @@ const EN: Dictionary = {
     "  risk                   show the block risk level",
     "  risk <medium|high>    block risk level (persisted)",
     "  fallback <ask|block>  policy when the risk threshold is crossed (persisted)",
+    "  escalation            show the highest permitted review tier",
+    "  escalation <judge|tiny|smol>  set the review ceiling (persisted)",
   ].join("\n"),
-  cmdDescription: "Auto-approve low-risk operations with a judge model",
-  statusEnabled: "auto-approve: ON (display {0}, blocks risk {1} and above, fallback {2}, judge {3})",
+  cmdDescription: "Auto-approve operations; configure display, risk, fallback, escalation <judge|tiny|smol>",
+  statusEnabled: "auto-approve: ON (display {0}, blocks risk {1} and above, fallback {2}, judge {3}, escalation {4})",
   statusJudgeNative: "native System One",
   statusJudgeChat: "@judge chat",
   statusDisabled: "auto-approve: OFF (bash/eval pass through natively)",
@@ -133,10 +141,16 @@ const EN: Dictionary = {
   cmdRiskMediumDescription: "block medium and high risk",
   cmdRiskHighDescription: "block high risk only",
   cmdFallbackDescription: "set the policy when the risk threshold is crossed (ask|block)",
-  cmdFallbackAskDescription: "deep review clears or asks the user in a dialog",
-  cmdFallbackBlockDescription: "deep review clears or blocks, never asks",
+  cmdFallbackAskDescription: "ask the user if the final permitted review still flags risk",
+  cmdFallbackBlockDescription: "block if the final permitted review still flags risk",
   fallbackStatus: "fallback policy: {0}",
   fallbackSwitched: "fallback policy set to {0}.",
+  cmdEscalationDescription: "set the highest review tier (judge|tiny|smol)",
+  cmdEscalationJudgeDescription: "judge only",
+  cmdEscalationTinyDescription: "escalate up to tiny",
+  cmdEscalationSmolDescription: "escalate up to smol",
+  escalationStatus: "escalation ceiling: {0}",
+  escalationSwitched: "escalation ceiling set to {0}.",
   displayStatus: "display mode: {0}",
   riskStatus: "block risk: {0}",
   confirmTitle: "⚠️ Dangerous command review",
@@ -150,7 +164,7 @@ const ZH: Dictionary = {
   help: [
     "auto-approve — 使用裁判模型自动审批 bash 命令与 eval 代码",
     "",
-    "用法: /auto-approve [on|off|status|display <off|marker|toast|both>|risk <medium|high>|fallback <ask|block>]",
+    "用法: /auto-approve [on|off|status|display <off|marker|toast|both>|risk <medium|high>|fallback <ask|block>|escalation <judge|tiny|smol>]",
     "",
     "  (不带参数)           切换启用状态并显示当前配置",
     "  on | off             启用 / 停用(会持久化)",
@@ -160,9 +174,11 @@ const ZH: Dictionary = {
     "  risk                   显示拦截的风险等级",
     "  risk <medium|high>   拦截的风险等级(会持久化)",
     "  fallback <ask|block> 风险阈值被越过时的策略(会持久化)",
+    "  escalation           显示允许的最高复核层级",
+    "  escalation <judge|tiny|smol>  设置复核上限(会持久化)",
   ].join("\n"),
-  cmdDescription: "使用裁判模型自动批准低风险操作",
-  statusEnabled: "auto-approve: 已启用(展示 {0},拦截风险 {1} 及以上,fallback {2},裁判 {3})",
+  cmdDescription: "自动审批操作；配置 display、risk、fallback、escalation <judge|tiny|smol>",
+  statusEnabled: "auto-approve: 已启用(展示 {0},拦截风险 {1} 及以上,fallback {2},裁判 {3},复核上限 {4})",
   statusJudgeNative: "原生 System One",
   statusJudgeChat: "@judge 聊天",
   statusDisabled: "auto-approve: 已停用(bash/eval 原生通过)",
@@ -208,10 +224,16 @@ const ZH: Dictionary = {
   cmdRiskMediumDescription: "拦截中、高风险",
   cmdRiskHighDescription: "仅拦截高风险",
   cmdFallbackDescription: "设置风险阈值被越过时的策略 (ask|block)",
-  cmdFallbackAskDescription: "深度复核放行,否则弹窗询问用户",
-  cmdFallbackBlockDescription: "深度复核放行,否则直接拦截,从不询问",
+  cmdFallbackAskDescription: "允许的最终复核仍有风险时询问用户",
+  cmdFallbackBlockDescription: "允许的最终复核仍有风险时直接拦截",
   fallbackStatus: "回退策略: {0}",
   fallbackSwitched: "回退策略已设为 {0}。",
+  cmdEscalationDescription: "设置最高复核层级 (judge|tiny|smol)",
+  cmdEscalationJudgeDescription: "仅使用 judge",
+  cmdEscalationTinyDescription: "最多升级至 tiny",
+  cmdEscalationSmolDescription: "最多升级至 smol",
+  escalationStatus: "复核上限: {0}",
+  escalationSwitched: "复核上限已设为 {0}。",
   displayStatus: "展示方式: {0}",
   riskStatus: "拦截风险等级: {0}",
   confirmTitle: "⚠️ 危险命令确认",

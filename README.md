@@ -30,10 +30,10 @@ The extension uses OMP's `@judge` model role for the initial assessment and `@ti
 
 1. **Initial assessment.** The judge reviews the full command or eval code, its working directory, relevant conversation excerpts, and detected script files.
 2. **Automatic approval.** An allow verdict below the configured risk threshold runs immediately.
-3. **Tiered review.** A deny verdict or a risk rating at or above the threshold triggers an independent assessment with `@tiny`. If tiny still flags the operation, is unavailable, or returns an unusable verdict, review escalates to `@smol`. A below-threshold verdict without a deny recommendation from either reviewer runs the operation automatically.
-4. **Block or ask.** Only after reaching `@smol` does an operation that remains flagged reach the configured block-or-ask policy. It is blocked by default. With `fallback: "ask"`, an interactive session can show smol's risk summary and let you allow it once or deny it. If smol cannot produce a usable verdict, or its flagged verdict lacks a summary, the operation is blocked without a dialog; an earlier tiny summary is not substituted.
+3. **Tiered review.** A deny verdict or a risk rating at or above the threshold escalates through the permitted tiers. `escalation: "judge"` uses only the initial judge; `"tiny"` allows an independent tiny review; `"smol"` allows tiny and then smol (the default). A below-threshold verdict without a deny recommendation at any tier runs the operation automatically.
+4. **Block or ask.** At the selected ceiling, an operation that remains flagged reaches the configured block-or-ask policy. It is blocked by default. With `fallback: "ask"`, an interactive session can show the final reviewer's risk summary and let you allow it once or deny it. If the final reviewer cannot produce a usable verdict, or its flagged verdict lacks a summary, the operation is blocked without a dialog; an earlier reviewer's summary is not substituted.
 
-The full command or eval code is submitted at every review stage, without a plugin-imposed subject length limit. An operation that cannot be assessed is blocked, not silently approved. Actual native judgment failures use the existing initial-assessment fallback through `@tiny` → `@smol`; a chat judge that produces no output uses the same fallback. Other chat errors and unparseable replies fail closed. If no usable verdict is available, the operation stays blocked. A missing risk summary cannot be approved through the confirmation dialog.
+The full command or eval code is submitted at every review stage, without a plugin-imposed subject length limit. An operation that cannot be assessed is blocked, not silently approved. Actual native judgment failures and silent chat judges fall back through the permitted review tiers: none with `"judge"`, only tiny with `"tiny"`, or tiny then smol with `"smol"`. Other chat errors and unparseable initial judge replies fail closed. The selected ceiling is never exceeded, including on assessment failure.
 
 Additional reviews add model latency only to flagged operations; smol is skipped when tiny clears the operation. Each tier independently receives the operation and context, not the previous reviewer's reasoning. After approval, execution is delegated to OMP's built-in tool, preserving its normal shell, output, cancellation, and eval behavior.
 
@@ -73,7 +73,7 @@ A `git push --force-with-lease=<ref>:<expected-sha>` (or `--force-with-lease` wi
 
 ### Headless sessions
 
-Subagents and sessions without a UI use the same `@judge` → `@tiny` → `@smol` escalation. An operation cleared at any tier can run automatically, including when smol overturns tiny's risk finding. Operations that remain flagged or cannot be assessed after exhausting review are blocked; `fallback: "ask"` never opens a dialog in a headless session.
+Subagents and sessions without a UI honor the same configured escalation ceiling. An operation cleared at any permitted tier can run automatically. Operations that remain flagged or cannot be assessed after exhausting permitted review are blocked; `fallback: "ask"` never opens a dialog in a headless session.
 
 ## Modes and runtime switching
 
@@ -95,6 +95,11 @@ Use these commands without restarting OMP. Changes persist, and command argument
 /auto-approve risk medium       # send medium- and high-risk calls to tiered review
 /auto-approve risk high         # send high-risk calls to tiered review (default)
 
+/auto-approve escalation        # show the current review ceiling
+/auto-approve escalation judge  # judge only, no escalation
+/auto-approve escalation tiny   # permit judge → tiny
+/auto-approve escalation smol   # permit judge → tiny → smol (default)
+
 /auto-approve fallback          # show the current fallback policy
 /auto-approve fallback block    # block operations still flagged after review (default)
 /auto-approve fallback ask      # offer allow-once/deny when a UI and summary are available
@@ -113,13 +118,14 @@ Optional settings live in `~/.omp/agent/auto-approve.json`. Missing values use t
 | `enabled` | `true` | Enable review of bash and eval. `false` passes through to the built-in tools. |
 | `display` | `"both"` | Approval feedback: `"off"`, `"marker"`, `"toast"`, or `"both"`. Blocked results are always visible. |
 | `blockRisk` | `"high"` | Minimum risk rating that triggers escalation at each review tier: `"medium"` or `"high"`. |
-| `fallback` | `"block"` | After exhausting review: `"block"` denies; `"ask"` offers confirmation only when smol returns a flagged verdict with a risk summary and an interactive UI is available. |
+| `fallback` | `"block"` | At the review ceiling: `"block"` denies; `"ask"` offers confirmation only when the final reviewer returns a flagged verdict with a risk summary and an interactive UI is available. |
+| `escalation` | `"smol"` | Highest permitted review tier: `"judge"` (judge only), `"tiny"` (judge → tiny), or `"smol"` (judge → tiny → smol). Also caps initial judge-failure fallback. |
 | `timeoutMs` | `30000` | Timeout in milliseconds for each model attempt. `0` disables the timeout. |
 | `idleMs` | `600000` | Idle time in milliseconds before review subprocesses are stopped. `0` keeps them alive until the session ends. |
 | `contextMaxChars` | `3000` | Total character budget for conversation excerpts. `0` omits conversation context. |
 | `scriptMaxChars` | `4000` | Per-file character budget for referenced scripts. `0` disables script-file reads. |
 
-`enabled`, `display`, `blockRisk`, and `fallback` are also available in the OMP Settings UI and through `omp plugin config get|set`. Saved host-setting changes take effect on the next tool call or settings read; no extension reload is needed. Project overrides take precedence over user host settings, which take precedence over the JSON file. A slash-command choice takes effect immediately and is not reset by unchanged host settings; a later host-setting change to that key takes precedence again. On restart, host settings take precedence over persisted slash-command choices.
+`enabled`, `display`, `blockRisk`, `fallback`, and `escalation` are also available in the OMP Settings UI and through `omp plugin config get|set`. Saved host-setting changes take effect on the next tool call or settings read; no extension reload is needed. Project overrides take precedence over user host settings, which take precedence over the JSON file. A slash-command choice takes effect immediately and is not reset by unchanged host settings; a later host-setting change to that key takes precedence again. On restart, host settings take precedence over persisted slash-command choices.
 
 `subjectMaxChars` is retired and has no effect. An existing stored value may remain as an unknown user key when other settings are persisted. Conversation and referenced-script budgets are unchanged.
 
@@ -135,8 +141,8 @@ Choose conversation and referenced-script budgets that fit your review models' c
 
 - **An approval gate, not a sandbox.** Model assessments can be wrong. Test representative commands with your chosen models before relying on unattended approvals.
 - **Only bash and eval are covered.** File-editing tools, browser tools, MCP tools, and other execution surfaces are outside this extension's scope.
-- **Flagged does not mean permanently blocked.** Tiny or smol can automatically approve an operation in any session, even with `fallback: "block"`. No setting disables this tiered auto-approval.
-- **Confirmation shows a model-generated summary**, not the raw command or code. It is available only when the full input was assessed and smol provides a flagged verdict with a risk summary.
+- **Flagged does not mean permanently blocked.** Permitted reviewers can automatically approve an operation in any session, even with `fallback: "block"`. `escalation: "judge"` disables additional review, not the initial judge's ability to auto-approve.
+- **Confirmation shows a model-generated summary**, not the raw command or code. It is available only when the full input was assessed and the final permitted reviewer provides a flagged verdict with a risk summary.
 - **Model input can contain hostile instructions.** Commands, scripts, and conversation excerpts are treated as untrusted data, but prompt-injection defenses are not a guarantee.
 - **Review data goes to your configured model providers.** Commands, code, conversation excerpts, and script contents may contain sensitive information. Credential redaction of conversation excerpts does not replace reviewing what you send to a provider.
 - **Assessment failures block execution.** Unavailable models, timeouts, and unusable verdicts do not grant permission.
@@ -154,7 +160,7 @@ The extension must be able to resolve the OMP executable for subprocess-based re
 | `judge unavailable` | Make sure OMP is installed and its executable is available to the running session. |
 | `judge unavailable (spawn)` | Read the error in the tool result. Check that the configured `judge` role resolves to an available provider/model. |
 | `no usable verdict` | Use a chat judge that can follow the structured response format. |
-| `native judge failed` | Check the judgment provider's availability and credentials. The initial assessment falls back to `@tiny` → `@smol`. |
+| `native judge failed` | Check the judgment provider's availability and credentials. Fallback uses only tiers permitted by `escalation`; `"judge"` disables fallback. |
 | `judge produced no output` | A judgment-only model may have been used without native integration. Update OMP or configure a chat-capable judge. |
 | Model timeout | Increase `timeoutMs` or choose a faster model. |
 | Provider context-length error | Reduce input budgets or use a model with a larger context window. |

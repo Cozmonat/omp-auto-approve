@@ -61,6 +61,18 @@ describe("ModeManager", () => {
     expect(onDisk.fallback).toBe("ask");
   });
 
+  test("escalation switches validate and persist only the selected key through reloads", () => {
+    for (const level of ["judge", "tiny", "smol"] as const) {
+      manager.setEscalation(level);
+      expect(manager.getEscalation()).toBe(level);
+      expect(JSON.parse(fs.readFileSync(store.configPath, "utf-8"))).toEqual({ escalation: level });
+      const reloaded = new ModeManager(new ConfigStore(undefined, path.join(tmp, "agent"), tmp, tmp));
+      expect(reloaded.getEscalation()).toBe(level);
+    }
+    expect(() => manager.setEscalation("unlimited")).toThrow();
+    expect(new ConfigStore(undefined, path.join(tmp, "agent"), tmp, tmp).config.escalation).toBe("smol");
+  });
+
   test("invalid enum values are rejected before touching state or disk", () => {
     expect(() => manager.setDisplay("loud")).toThrow();
     expect(() => manager.setBlockRisk("critical" as never)).toThrow();

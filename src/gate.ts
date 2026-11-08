@@ -6,16 +6,14 @@
  * (policy.ts).  Stage 1 runs natively (native-judge.ts: one typed `risk`
  * judgment through the host's judge-role chain) when the host `judge` role
  * resolves to a System One backend, else on the judge model through the
- * persistent RPC child (judge.ts).  A failed native judgment, or a chat
- * judge that produces no output at all, falls back to the @tiny → @smol
- * chain re-running the judge's chat prompt, keeping a lane warning.  Below
- * the threshold the call delegates to the native tool via ctx.invokeTool
- * (inheriting shell path resolution, env hardening, PTY and output
- * truncation for bash; in-process execution for eval).  At or above the
- * threshold a deep-analysis model re-analyzes the subject in every session
- * and under every fallback: @tiny escalates to @smol unless it clears the
- * subject. A clear from either tier auto-approves; a final confirmed risk
- * blocks (fallback=block, or any headless session) or is reviewed by the user
+ * persistent RPC child (judge.ts). A failed native judgment, or a chat
+ * judge that produces no output, falls back through the permitted tiers
+ * while retaining a lane warning. Below the threshold the call delegates
+ * to the native tool via ctx.invokeTool (inheriting shell path resolution,
+ * env hardening, PTY and output truncation for bash; in-process execution
+ * for eval). Flagged operations receive independent reviews up to the
+ * configured ceiling; any clear auto-approves. At the ceiling, confirmed
+ * risk blocks (fallback=block, or headless) or is reviewed by the user
  * in a dialog (fallback=ask with a UI). Headless sessions never prompt;
  * the denial text tells the model why (judge declined / risk rating, plus
  * the final review's finding / judge unavailable, and a headless note)
@@ -32,7 +30,7 @@
  */
 import {
   buildJudgePrompt,
-  DEEP_MODELS,
+  ESCALATION_MODELS,
   JUDGE_MODEL,
   runDeepAnalysis,
   runJudgeFallback,
@@ -67,7 +65,7 @@ export interface ToolGateDeps {
   logger: LoggerLike;
   /** Persistent judge child driver (verdict pass, JSON). */
   invoker: JudgeInvoker;
-  /** Persistent deep-analysis child driver (verdict pass, tiny→smol). */
+  /** Persistent deep-analysis child driver for the permitted review tiers. */
   deepInvoker: JudgeInvoker;
   /** Native System One stage-1 lane (resolved per call; no lane = the RPC
    *  chat judge decides). */
@@ -316,7 +314,7 @@ export class ToolGate {
     // WHY the subject runs, not just what it does. "" when there is no
     // session history or the budget is 0 (subject-only judgement).
     const contextSection = this.deps.contextGatherer.section(ctx, cfg.contextMaxChars);
-    // Referenced script files are read so both models judge what the subject
+    // Referenced script files are read so every tier judges what the subject
     // actually executes; multi-line inline scripts are covered by the rubric.
     const scriptSection = this.scriptSection(subject, execCwd, cfg);
     // Stage 1 runs natively when the host's `judge` role resolves to a
@@ -364,8 +362,8 @@ export class ToolGate {
       return { content: [{ type: "text", text: "(aborted)" }], details: { aborted: true } };
     }
 
-    // A broken stage-1 lane (not the command) falls back to DEEP_MODELS
-    // (@tiny → @smol) re-running the judge's chat prompt and JSON verdict
+    // A broken stage-1 lane (not the command) falls back through permitted
+    // tiers re-running the judge's chat prompt and JSON verdict
     // contract, and keeps warning that the lane failed:
     //  - "native": the native judgment failed (provider error, timeout, no
     //    usable answer).  The chat @judge is skipped — it would resolve to
@@ -378,14 +376,14 @@ export class ToolGate {
       else if (outcome.kind === "empty" && outcome.reason !== "unparseable verdict") laneFailure = "silent";
     }
     let fallbackModel: string | undefined;
-    if (laneFailure && outcome.kind !== "verdict") {
+    if (laneFailure && outcome.kind !== "verdict" && cfg.escalation !== "judge") {
       log(
-        `${laneFailure === "native" ? "native judge failed" : "judge silent"} (${outcome.reason}); falling back to ${[...DEEP_MODELS].join(", ")}`,
+        `${laneFailure === "native" ? "native judge failed" : "judge silent"} (${outcome.reason}); falling back to ${ESCALATION_MODELS[cfg.escalation].join(", ")}`,
       );
       const fallback = await runJudgeFallback(
         invoker,
         subject,
-        { cwd: execCwd, context: contextSection, script: scriptSection, timeoutMs: cfg.timeoutMs, signal, subject: subjectInfo },
+        { cwd: execCwd, context: contextSection, script: scriptSection, timeoutMs: cfg.timeoutMs, escalation: cfg.escalation, signal, subject: subjectInfo },
         logger,
       );
       if (signal?.aborted) {
@@ -431,11 +429,10 @@ export class ToolGate {
       return this.delegate(params, signal, onUpdate, ctx);
     }
 
-    // A real first-pass risk verdict receives threshold-aware tiered review.
-    // Either tier can clear it; only the final tier's risk assessment may
-    // reach a dialog. Missing analysis cannot produce an approvable dialog.
+    // Review only up to the configured ceiling. A clear can approve early;
+    // only the selected final assessment may supply a confirmation summary.
     const canAsk = cfg.fallback === "ask" && ctx.hasUI;
-    const deepEscalation = outcome.kind === "verdict";
+    const deepEscalation = outcome.kind === "verdict" && cfg.escalation !== "judge";
     if (outcome.kind !== "verdict") {
       log(`first pass produced no verdict (outcome=${outcome.kind}); blocking without deep analysis`);
     }
@@ -445,7 +442,7 @@ export class ToolGate {
       deep = await runDeepAnalysis(
         deepInvoker,
         subject,
-        { cwd: execCwd, context: contextSection, script: scriptSection, timeoutMs: cfg.timeoutMs, blockRisk: cfg.blockRisk, signal, subject: subjectInfo },
+        { cwd: execCwd, context: contextSection, script: scriptSection, timeoutMs: cfg.timeoutMs, blockRisk: cfg.blockRisk, escalation: cfg.escalation, signal, subject: subjectInfo },
         logger,
       );
       if (signal?.aborted) {
@@ -461,10 +458,11 @@ export class ToolGate {
         return this.delegate(params, signal, onUpdate, ctx);
       }
     }
-    if (deepEscalation && canAsk && deep?.verdict?.summary) {
+    const reviewVerdict = cfg.escalation === "judge" ? verdict : deep?.verdict;
+    if (canAsk && reviewVerdict?.summary) {
       // Only a usable model-generated summary appears in the dialog.
       // Without one, the hidden command cannot be reviewed by the user.
-      const body = `${deep.verdict.summary}\n\n${t.format("allowPrompt")}`;
+      const body = `${reviewVerdict.summary}\n\n${t.format("allowPrompt")}`;
       const choice = await this.confirmDialog(ctx, t.format("confirmTitle"), body);
       if (choice === "allow") {
         // Interrupted after approval → do not execute.

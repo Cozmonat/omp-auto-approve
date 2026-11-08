@@ -23,7 +23,7 @@ import * as child_process from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import { getConfigDir, type BlockRisk } from "./config";
+import { getConfigDir, type BlockRisk, type EscalationLevel } from "./config";
 import { decide } from "./policy";
 import {
   emptyCompletionReason,
@@ -59,10 +59,12 @@ export const JUDGE_DEEP_SYSTEM_PROMPT =
  *  per-plugin override — model selection has one source of truth. */
 export const JUDGE_MODEL = "@judge";
 
-/** Host role chain shared by deep review and the initial-assessment fallback.
- *  Deep review escalates flagged or unusable assessments; the initial
- *  fallback advances only until it obtains a parseable verdict. */
-export const DEEP_MODELS: readonly string[] = ["@tiny", "@smol"];
+/** Permitted review chains, including fallback after initial judge failure. */
+export const ESCALATION_MODELS: Readonly<Record<EscalationLevel, readonly string[]>> = {
+  judge: [],
+  tiny: ["@tiny"],
+  smol: ["@tiny", "@smol"],
+};
 
 const CONTEXT_FILE_NAMES = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "copilot-instructions.md"];
 
@@ -1157,18 +1159,19 @@ export interface DeepAnalysis {
   verdict: JudgeVerdict | null;
 }
 
-/** Review with @tiny, escalating to @smol unless @tiny clears the subject
- *  under the configured threshold. Only the final tier's assessment may
- *  authorize a dialog; if it cannot answer, return null and fail closed.
- *  Every tier independently reviews the same full subject and context. */
+/** Independently review the same full subject and context up to the selected
+ *  ceiling, stopping early when a tier clears it. Only the final permitted
+ *  tier's assessment may authorize a dialog; missing output fails closed. */
 export async function runDeepAnalysis(
   invoker: JudgeInvoker,
   command: string,
-  opts: { cwd?: string; context?: string; script?: string; timeoutMs: number; blockRisk: BlockRisk; signal?: AbortSignal; subject?: SubjectInfo },
+  opts: { cwd?: string; context?: string; script?: string; timeoutMs: number; blockRisk: BlockRisk; escalation: EscalationLevel; signal?: AbortSignal; subject?: SubjectInfo },
   logger?: LoggerLike,
 ): Promise<DeepAnalysis | null> {
+  const models = ESCALATION_MODELS[opts.escalation];
+  if (models.length === 0) return null;
   const prompt = buildDeepPrompt(command, opts.cwd, opts.context, opts.script, opts.subject);
-  for (const model of DEEP_MODELS) {
+  for (const model of models) {
     if (opts.signal?.aborted) return null;
     let outcome: PromptOutcome | null;
     try {
@@ -1181,7 +1184,7 @@ export async function runDeepAnalysis(
       const text = outcome.text.trim();
       const verdict = parseJudgeVerdict(text);
       const decision = decide(verdict, opts.blockRisk);
-      if (decision.verdict === "allow" || model === DEEP_MODELS.at(-1)) {
+      if (decision.verdict === "allow" || model === models.at(-1)) {
         return { text, model, verdict };
       }
       logger?.log(`deep: ${model} did not clear the subject (${decision.reason}); escalating`);
@@ -1204,8 +1207,8 @@ export interface JudgeFallback {
 /** Fallback verdict pass for a silent judge: the primary judge produced no
  *  output at all (e.g. the `judge` role resolved to a native System One /
  *  typesafe model that cannot answer a chat prompt). Re-runs the judge's
- *  own prompt and JSON verdict contract on DEEP_MODELS (@tiny first, then
- *  @smol); the first candidate that yields a parseable verdict wins.
+ *  own prompt and JSON verdict contract on the permitted review tiers;
+ *  the first candidate that yields a parseable verdict wins.
  *  Returns null when no candidate does — the caller keeps the silent
  *  outcome and fails closed. `opts.script` carries the referenced-script
  *  contents section, built once by the caller and reused by every
@@ -1213,11 +1216,13 @@ export interface JudgeFallback {
 export async function runJudgeFallback(
   invoker: JudgeInvoker,
   command: string,
-  opts: { cwd?: string; context?: string; script?: string; timeoutMs: number; signal?: AbortSignal; subject?: SubjectInfo },
+  opts: { cwd?: string; context?: string; script?: string; timeoutMs: number; escalation: EscalationLevel; signal?: AbortSignal; subject?: SubjectInfo },
   logger?: LoggerLike,
 ): Promise<JudgeFallback | null> {
+  const models = ESCALATION_MODELS[opts.escalation];
+  if (models.length === 0) return null;
   const prompt = buildJudgePrompt(command, opts.cwd, opts.context, opts.script, opts.subject);
-  for (const model of DEEP_MODELS) {
+  for (const model of models) {
     if (opts.signal?.aborted) return null;
     let outcome: JudgeOutcome;
     try {

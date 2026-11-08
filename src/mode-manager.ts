@@ -2,15 +2,16 @@
  * Auto Approve — runtime mode management.
  *
  * Thin validation layer over ConfigStore for the keys a slash command may
- * switch at runtime (enabled / display / blockRisk).  Setters validate the
+ * switch at runtime. Setters validate the
  * value, apply it in memory immediately, and persist only the changed key.
  */
 
-import type { BlockRisk, ConfigStore, DisplayMode, FallbackMode } from "./config";
+import type { BlockRisk, ConfigStore, DisplayMode, EscalationLevel, FallbackMode } from "./config";
 
 export const DISPLAY_VALUES: readonly DisplayMode[] = ["off", "marker", "toast", "both"];
 export const BLOCK_RISK_VALUES: readonly BlockRisk[] = ["medium", "high"];
 export const FALLBACK_VALUES: readonly FallbackMode[] = ["ask", "block"];
+export const ESCALATION_VALUES: readonly EscalationLevel[] = ["judge", "tiny", "smol"];
 
 export class ModeManager {
   constructor(private readonly configStore: ConfigStore) {}
@@ -33,6 +34,18 @@ export class ModeManager {
       throw new Error(`invalid fallback value: ${value} (expected ${FALLBACK_VALUES.join("|")})`);
     }
     this.configStore.update({ fallback: value as FallbackMode });
+    this.configStore.persist();
+  }
+
+  getEscalation(): EscalationLevel {
+    return this.configStore.config.escalation;
+  }
+
+  setEscalation(value: string): void {
+    if (!(ESCALATION_VALUES as readonly string[]).includes(value)) {
+      throw new Error(`invalid escalation value: ${value} (expected ${ESCALATION_VALUES.join("|")})`);
+    }
+    this.configStore.update({ escalation: value as EscalationLevel });
     this.configStore.persist();
   }
 
