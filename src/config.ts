@@ -56,7 +56,7 @@ export interface AutoApproveConfig {
 
 export const DEFAULT_CONFIG: AutoApproveConfig = {
   enabled: true,
-  display: "both",
+  display: "toast",
   blockRisk: "high",
   fallback: "block",
   escalation: "smol",
@@ -74,10 +74,7 @@ export function mergeConfig(user: unknown): AutoApproveConfig {
   const u = user as Record<string, unknown>;
   return {
     enabled: typeof u.enabled === "boolean" ? u.enabled : DEFAULT_CONFIG.enabled,
-    display:
-      u.display === "off" || u.display === "marker" || u.display === "toast" || u.display === "both"
-        ? u.display
-        : DEFAULT_CONFIG.display,
+    display: isDisplayMode(u.display) ? u.display : DEFAULT_CONFIG.display,
     blockRisk: u.blockRisk === "medium" ? "medium" : DEFAULT_CONFIG.blockRisk,
     fallback: u.fallback === "ask" || u.fallback === "block" ? u.fallback : DEFAULT_CONFIG.fallback,
     escalation: u.escalation === "judge" || u.escalation === "tiny" || u.escalation === "smol"
@@ -98,6 +95,23 @@ export function mergeConfig(user: unknown): AutoApproveConfig {
 /** Package name under which OMP stores this plugin's settings
  *  (omp-plugins.lock.json / plugin-overrides.json). */
 const OMP_PLUGIN_NAME = "auto-approve";
+
+function isDisplayMode(value: unknown): value is DisplayMode {
+  return value === "off" || value === "marker" || value === "toast" || value === "both";
+}
+
+async function writeHostDisplay(display: DisplayMode, lockfile: string): Promise<void> {
+  // Use the same lockfile writer as OMP Settings and `omp plugin config set`.
+  // These modules are only available inside OMP, not in standalone Bun or pi.
+  const [{ PluginManager }, { getPluginsLockfile }] = await Promise.all([
+    import("@oh-my-pi/pi-coding-agent/extensibility/plugins"),
+    import("@oh-my-pi/pi-utils/dirs"),
+  ]);
+  if (fs.realpathSync(lockfile) !== fs.realpathSync(getPluginsLockfile())) {
+    throw new Error("OMP is using a different plugin settings file");
+  }
+  await new PluginManager().setPluginSetting(OMP_PLUGIN_NAME, "display", display);
+}
 
 /** Setting keys this plugin honors from OMP's plugin-settings stores.
  *  Must stay in sync with the `omp.settings` schema in package.json. */
@@ -132,7 +146,7 @@ export function getPluginsDir(home?: string): string {
   return path.join(base, ".omp", "plugins");
 }
 
-/** Read OMP's plugin settings for this package (host-owned stores, read-only).
+/** Read OMP's plugin settings for this package.
  *  Project overrides (<cwd>/.omp/plugin-overrides.json, then .pi) win over
  *  the user lockfile (<plugins dir>/omp-plugins.lock.json).  Never throws;
  *  returns {} when the stores are absent or unreadable. */
@@ -142,14 +156,18 @@ export function readHostPluginSettings(cwd: string = process.cwd(), home?: strin
   if (isPlainObject(lock) && isPlainObject(lock.settings) && isPlainObject(lock.settings[OMP_PLUGIN_NAME])) {
     user = lock.settings[OMP_PLUGIN_NAME];
   }
+  const project = readProjectPluginSettings(cwd);
+  return project ? { ...user, ...project } : user;
+}
+
+function readProjectPluginSettings(cwd: string = process.cwd()): Record<string, unknown> | undefined {
   for (const base of [".omp", ".pi"]) {
     const overrides = readJsonFile(path.join(cwd, base, "plugin-overrides.json"));
     if (!isPlainObject(overrides) || !isPlainObject(overrides.settings)) continue;
     if (isPlainObject(overrides.settings[OMP_PLUGIN_NAME])) {
-      return { ...user, ...overrides.settings[OMP_PLUGIN_NAME] };
+      return overrides.settings[OMP_PLUGIN_NAME];
     }
   }
-  return user;
 }
 
 /** Apply OMP plugin settings over a merged config (host settings win).
@@ -165,7 +183,7 @@ function applyHostSettings(
     config.enabled = host.enabled;
     applied.push("enabled");
   }
-  if (host.display === "off" || host.display === "marker" || host.display === "toast" || host.display === "both") {
+  if (isDisplayMode(host.display)) {
     config.display = host.display;
     applied.push("display");
   }
@@ -232,6 +250,7 @@ export class ConfigStore {
     configDir?: string,
     private readonly home?: string,
     private readonly cwd?: string,
+    private readonly persistHostDisplay = writeHostDisplay,
   ) {
     const dir = configDir ?? getConfigDir();
     this.configPath = path.join(dir, "auto-approve.json");
@@ -283,10 +302,34 @@ export class ConfigStore {
     this.logger?.log(`config updated: ${Object.keys(this.dirty).join(",")}`);
   }
 
+  /** Save display in whichever user store owns the effective setting.
+   *  Read-only project overrides can only be changed for this session. */
+  async setDisplay(display: DisplayMode): Promise<"saved" | "project" | "unsaved"> {
+    const config = this.config;
+    if (isDisplayMode(readProjectPluginSettings(this.cwd)?.display)) {
+      config.display = display;
+      delete this.dirty.display;
+      return "project";
+    }
+    if (isDisplayMode(this.hostSettings.display)) {
+      try {
+        await this.persistHostDisplay(display, path.join(getPluginsDir(this.home), "omp-plugins.lock.json"));
+        if (this.config.display !== display) return "unsaved";
+        delete this.dirty.display;
+        return "saved";
+      } catch (e) {
+        this.logger?.log(`host display persist failed: ${e instanceof Error ? e.message : String(e)}`);
+        return "unsaved";
+      }
+    }
+    this.update({ display });
+    return this.persist() ? "saved" : "unsaved";
+  }
+
   /** Write dirty runtime changes back to the config file, preserving every
-   *  other user-authored key.  Never throws — persistence is best-effort. */
-  persist(): void {
-    if (Object.keys(this.dirty).length === 0) return;
+   *  other user-authored key. Return false when the write failed. */
+  persist(): boolean {
+    if (Object.keys(this.dirty).length === 0) return true;
     try {
       let raw: Record<string, unknown> = {};
       if (fs.existsSync(this.configPath)) {
@@ -299,8 +342,10 @@ export class ConfigStore {
       fs.writeFileSync(this.configPath, JSON.stringify(raw, null, 2), "utf-8");
       this.dirty = {};
       this.logger?.log(`config persisted: ${this.configPath}`);
+      return true;
     } catch (e) {
       this.logger?.log(`config persist failed: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
     }
   }
 }

@@ -183,7 +183,7 @@ describe("BashGate", () => {
 
   test("low-risk verdict auto-approves: delegates with both surfaces", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: lowVerdict }], {});
-    const rig = makeRig(factory, children);
+    const rig = makeRig(factory, children, { display: "both" });
     const updates: string[] = [];
     const { ctx, calls, notifications, statuses, scheduled } = makeCtx();
     const result = await rig.gate.execute(
@@ -232,7 +232,7 @@ describe("BashGate", () => {
 
   test("blocked verdict: no tool-card updates, analyzing status cleared, denial text returned", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
-    const rig = makeRig(factory, children);
+    const rig = makeRig(factory, children, { display: "marker" });
     const updates: string[] = [];
     const { ctx, calls, notifications, statuses } = makeCtx();
     const result = await rig.gate.execute(
@@ -312,9 +312,9 @@ describe("BashGate", () => {
     await rig.dispose();
   });
 
-  test("display=toast shows the approval toast without tool-card lines", async () => {
+  test("the default display shows the approval toast without a marker or tool-card lines", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: lowVerdict }], {});
-    const rig = makeRig(factory, children, { display: "toast" });
+    const rig = makeRig(factory, children);
     const updates: string[] = [];
     const { ctx, calls, notifications, statuses } = makeCtx();
     await rig.gate.execute(
@@ -1724,7 +1724,7 @@ describe("EvalGate", () => {
     expect(calls[0]?.params).toEqual({ language: "js", code: "console.log(1)" });
     expect(children).toHaveLength(1);
     expect(updates).toHaveLength(0);
-    expect(statuses.some((s) => s.text?.includes("approved"))).toBe(true);
+    expect(statuses).toHaveLength(0);
     expect(notifications.some((n) => n.level === "info" && n.msg.includes("Auto-approved"))).toBe(true);
     await rig.dispose();
   });

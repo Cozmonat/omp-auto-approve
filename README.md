@@ -88,8 +88,8 @@ Use these commands without restarting OMP. Changes persist, and command argument
 /auto-approve display           # show the current display mode
 /auto-approve display off       # hide approval markers and toasts
 /auto-approve display marker    # show transient markers on the status row
-/auto-approve display toast     # show only the result toast
-/auto-approve display both      # show a marker and result toast (default)
+/auto-approve display toast     # show only the result toast (default)
+/auto-approve display both      # show a marker and result toast
 
 /auto-approve risk              # show the current risk threshold
 /auto-approve risk medium       # send medium- and high-risk calls to tiered review
@@ -111,12 +111,12 @@ While enabled, Auto Approve appends safe-call guidance to the agent's system pro
 
 ## Configuration
 
-Optional settings live in `~/.omp/agent/auto-approve.json`. Missing values use the defaults below. Runtime commands create the file when needed and update only the changed key.
+Optional settings live in `~/.omp/agent/auto-approve.json`. Missing values use the defaults below. Runtime commands update only the selected setting.
 
 | Key | Default | Purpose |
 |---|---|---|
 | `enabled` | `true` | Enable review of bash and eval. `false` passes through to the built-in tools. |
-| `display` | `"both"` | Approval feedback: `"off"`, `"marker"`, `"toast"`, or `"both"`. Blocked results are always visible. |
+| `display` | `"toast"` | Approval feedback: `"off"`, `"marker"`, `"toast"`, or `"both"`. Blocked results are always visible. |
 | `blockRisk` | `"high"` | Minimum risk rating that triggers escalation at each review tier: `"medium"` or `"high"`. |
 | `fallback` | `"block"` | At the review ceiling: `"block"` denies; `"ask"` offers confirmation only when the final reviewer returns a flagged verdict with a risk summary and an interactive UI is available. |
 | `escalation` | `"smol"` | Highest permitted review tier: `"judge"` (judge only), `"tiny"` (judge → tiny), or `"smol"` (judge → tiny → smol). Also caps initial judge-failure fallback. |
@@ -125,7 +125,7 @@ Optional settings live in `~/.omp/agent/auto-approve.json`. Missing values use t
 | `contextMaxChars` | `3000` | Total character budget for conversation excerpts. `0` omits conversation context. |
 | `scriptMaxChars` | `4000` | Per-file character budget for referenced scripts. `0` disables script-file reads. |
 
-`enabled`, `display`, `blockRisk`, `fallback`, and `escalation` are also available in the OMP Settings UI and through `omp plugin config get|set`. Saved host-setting changes take effect on the next tool call or settings read; no extension reload is needed. Project overrides take precedence over user host settings, which take precedence over the JSON file. A slash-command choice takes effect immediately and is not reset by unchanged host settings; a later host-setting change to that key takes precedence again. On restart, host settings take precedence over persisted slash-command choices.
+`enabled`, `display`, `blockRisk`, `fallback`, and `escalation` are also available in the OMP Settings UI and through `omp plugin config get|set`. Saved host-setting changes take effect on the next tool call or settings read; no extension reload is needed. Project overrides take precedence over user host settings, which take precedence over the JSON file. If OMP already stores a user-level `display` setting, `/auto-approve display <mode>` updates that setting; otherwise it saves to the JSON file. Where the project overrides `display`, the slash command changes it only for the current session. Other slash-command choices take effect immediately, but on restart host settings take precedence over values saved to the JSON file.
 
 `subjectMaxChars` is retired and has no effect. An existing stored value may remain as an unknown user key when other settings are persisted. Conversation and referenced-script budgets are unchanged.
 

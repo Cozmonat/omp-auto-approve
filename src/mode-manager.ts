@@ -53,12 +53,11 @@ export class ModeManager {
     return this.configStore.config.display;
   }
 
-  setDisplay(value: string): void {
+  setDisplay(value: string): Promise<"saved" | "project" | "unsaved"> {
     if (!(DISPLAY_VALUES as readonly string[]).includes(value)) {
       throw new Error(`invalid display value: ${value} (expected ${DISPLAY_VALUES.join("|")})`);
     }
-    this.configStore.update({ display: value as DisplayMode });
-    this.configStore.persist();
+    return this.configStore.setDisplay(value as DisplayMode);
   }
 
   getBlockRisk(): BlockRisk {

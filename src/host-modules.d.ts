@@ -1,8 +1,6 @@
 /**
- * Host-only OMP modules loaded at runtime by native-judge.ts.  The plugin
- * ships no copy (the build marks `@oh-my-pi/*` external; the host remaps
- * plugin imports to its own graph), so exports are `unknown` here and
- * native-judge.ts validates each one before use.
+ * Host-only OMP modules loaded at runtime. The plugin ships no copy;
+ * the build marks `@oh-my-pi/*` external and the host remaps the imports.
  */
 declare module "@oh-my-pi/pi-coding-agent/judgment" {
   export const hasNativeJudge: unknown;
@@ -11,4 +9,14 @@ declare module "@oh-my-pi/pi-coding-agent/judgment" {
 
 declare module "@oh-my-pi/pi-coding-agent/config/settings" {
   export const Settings: unknown;
+}
+
+declare module "@oh-my-pi/pi-coding-agent/extensibility/plugins" {
+  export class PluginManager {
+    setPluginSetting(pluginName: string, key: string, value: unknown): Promise<void>;
+  }
+}
+
+declare module "@oh-my-pi/pi-utils/dirs" {
+  export function getPluginsLockfile(): string;
 }

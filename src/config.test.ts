@@ -82,7 +82,7 @@ describe("file parsing", () => {
         JSON.stringify({ display: "verbose", blockRisk: "critical", timeoutMs: -5 }),
       );
       const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
-      expect(store.config.display).toBe("both");
+      expect(store.config.display).toBe("toast");
       expect(store.config.blockRisk).toBe("high");
       expect(store.config.timeoutMs).toBe(DEFAULT_CONFIG.timeoutMs);
     } finally {
@@ -323,7 +323,7 @@ describe("host plugin settings", () => {
       fs.mkdirSync(pluginsDir, { recursive: true });
       fs.writeFileSync(path.join(pluginsDir, "omp-plugins.lock.json"), "{not json");
       const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
-      expect(store.config.display).toBe("both");
+      expect(store.config.display).toBe("toast");
     } finally {
       env.cleanup();
     }

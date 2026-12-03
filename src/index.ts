@@ -180,8 +180,10 @@ export function registerAutoApproveCommand(
           showCommandResult(ctx, t.format("help"));
           return;
         }
-        modeManager.setDisplay(value);
-        showCommandResult(ctx, t.format("switchDisplay", value));
+        const result = await modeManager.setDisplay(value);
+        const message = result === "saved" ? "switchDisplay"
+          : result === "project" ? "switchDisplayProject" : "switchDisplayUnsaved";
+        showCommandResult(ctx, t.format(message, value));
       } else if (arg.startsWith("risk ")) {
         const value = arg.slice("risk ".length).trim();
         if (!(BLOCK_RISK_VALUES as readonly string[]).includes(value)) {

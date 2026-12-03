@@ -27,7 +27,6 @@ describe("ModeManager", () => {
 
   test("getters reflect the loaded config", () => {
     expect(manager.isEnabled()).toBe(true);
-    expect(manager.getDisplay()).toBe("both");
     expect(manager.getBlockRisk()).toBe("high");
     expect(manager.getFallback()).toBe("block");
   });
@@ -40,11 +39,10 @@ describe("ModeManager", () => {
     expect(onDisk.display).toBeUndefined(); // untouched key not written
   });
 
-  test("setDisplay applies and persists", () => {
-    manager.setDisplay("toast");
-    expect(manager.getDisplay()).toBe("toast");
-    const onDisk = JSON.parse(fs.readFileSync(store.configPath, "utf-8"));
-    expect(onDisk.display).toBe("toast");
+  test("setDisplay applies and persists", async () => {
+    await manager.setDisplay("marker");
+    expect(manager.getDisplay()).toBe("marker");
+    expect(new ConfigStore(undefined, path.join(tmp, "agent"), tmp, tmp).config.display).toBe("marker");
   });
 
   test("setBlockRisk applies and persists", () => {
@@ -77,15 +75,15 @@ describe("ModeManager", () => {
     expect(() => manager.setDisplay("loud")).toThrow();
     expect(() => manager.setBlockRisk("critical" as never)).toThrow();
     expect(() => manager.setFallback("loud")).toThrow();
-    expect(manager.getDisplay()).toBe("both");
+    expect(manager.getDisplay()).toBe("toast");
     expect(manager.getBlockRisk()).toBe("high");
     expect(manager.getFallback()).toBe("block");
     expect(fs.existsSync(store.configPath)).toBe(false); // nothing persisted
   });
 
-  test("multiple switches batch into a single persist of the changed keys", () => {
+  test("successive switches preserve both changed keys", async () => {
     manager.setEnabled(false);
-    manager.setDisplay("off");
+    await manager.setDisplay("off");
     const onDisk = JSON.parse(fs.readFileSync(store.configPath, "utf-8"));
     expect(onDisk).toEqual({ enabled: false, display: "off" });
   });

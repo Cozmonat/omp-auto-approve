@@ -41,7 +41,7 @@
         ]
       },
       "display": {
-        "default": "both",
+        "default": "toast",
         "description": "Where approval markers appear: off (silent approvals), marker (transient status-row markers), toast (assessment-result toast only), both (marker + assessment-result toast). Blocked verdicts are always visible.",
         "type": "enum",
         "values": [

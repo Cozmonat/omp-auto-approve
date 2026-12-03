@@ -201,6 +201,71 @@ describe("/auto-approve handler", () => {
     expect(new ConfigStore(quietLogger, configDir, configDir, configDir).config.display).toBe("toast");
   });
 
+  test("display changes reach the OMP user setting that wins on restart", async () => {
+    const configDir = tmpDir();
+    const pluginsDir = path.join(configDir, ".omp", "plugins");
+    const lockfile = path.join(pluginsDir, "omp-plugins.lock.json");
+    fs.mkdirSync(pluginsDir, { recursive: true });
+    fs.writeFileSync(lockfile, JSON.stringify({ settings: { "auto-approve": { display: "both", enabled: false } } }));
+    const store = new ConfigStore(quietLogger, configDir, configDir, configDir, async (display) => {
+      const config = JSON.parse(fs.readFileSync(lockfile, "utf-8"));
+      config.settings["auto-approve"].display = display;
+      fs.writeFileSync(lockfile, JSON.stringify(config));
+    });
+    const { pi, command } = makeCommandPi();
+    registerAutoApproveCommand(pi, new ModeManager(store), t, chatOnly);
+    const { ctx, messages } = makeCommandCtx();
+
+    await command().handler("display marker", ctx);
+
+    expect(messages).toEqual(["display set to marker."]);
+    const reloaded = new ConfigStore(quietLogger, configDir, configDir, configDir);
+    expect(reloaded.config.display).toBe("marker");
+    expect(reloaded.config.enabled).toBe(false);
+    expect(fs.existsSync(store.configPath)).toBe(false);
+  });
+
+  test("display is session-only under a project override", async () => {
+    const configDir = tmpDir();
+    const projectDir = path.join(configDir, ".omp");
+    fs.mkdirSync(projectDir);
+    fs.writeFileSync(path.join(projectDir, "plugin-overrides.json"), JSON.stringify({
+      settings: { "auto-approve": { display: "both" } },
+    }));
+    const manager = makeModeManager(configDir);
+    const { pi, command } = makeCommandPi();
+    registerAutoApproveCommand(pi, manager, t, chatOnly);
+    const { ctx, messages } = makeCommandCtx();
+
+    await command().handler("display off", ctx);
+
+    expect(messages).toEqual(["display set to off for this session; the project override is unchanged."]);
+    expect(manager.getDisplay()).toBe("off");
+    expect(makeModeManager(configDir).getDisplay()).toBe("both");
+    expect(fs.existsSync(path.join(configDir, "auto-approve.json"))).toBe(false);
+  });
+
+  test("display reports an OMP write failure without claiming a save", async () => {
+    const configDir = tmpDir();
+    const pluginsDir = path.join(configDir, ".omp", "plugins");
+    fs.mkdirSync(pluginsDir, { recursive: true });
+    fs.writeFileSync(path.join(pluginsDir, "omp-plugins.lock.json"), JSON.stringify({
+      settings: { "auto-approve": { display: "both" } },
+    }));
+    const store = new ConfigStore(quietLogger, configDir, configDir, configDir, async () => {
+      throw new Error("host settings are read-only");
+    });
+    const { pi, command } = makeCommandPi();
+    registerAutoApproveCommand(pi, new ModeManager(store), t, chatOnly);
+    const { ctx, messages } = makeCommandCtx();
+
+    await command().handler("display off", ctx);
+
+    expect(messages).toEqual(["could not save display mode off."]);
+    expect(store.config.display).toBe("both");
+    expect(fs.existsSync(store.configPath)).toBe(false);
+  });
+
   test("risk <level> validates, switches, and persists", async () => {
     const configDir = tmpDir();
     const modeManager = makeModeManager(configDir);
@@ -272,9 +337,9 @@ describe("/auto-approve handler", () => {
 
     let { ctx, messages } = makeCommandCtx();
     await runCommand(modeManager, cmd.handler, "display", ctx);
-    expect(messages).toEqual(["display mode: both"]); // default
+    expect(messages).toEqual(["display mode: toast"]);
 
-    modeManager.setDisplay("marker");
+    await modeManager.setDisplay("marker");
     ({ ctx, messages } = makeCommandCtx());
     await runCommand(modeManager, cmd.handler, "display", ctx);
     expect(messages).toEqual(["display mode: marker"]);

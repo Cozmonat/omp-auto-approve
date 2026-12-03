@@ -19,6 +19,8 @@ interface Dictionary {
   switchEnabled: string;
   switchDisabled: string;
   switchDisplay: string;
+  switchDisplayProject: string;
+  switchDisplayUnsaved: string;
   switchRisk: string;
   notifyApproved: string;
   notifyBlocked: string;
@@ -102,6 +104,8 @@ const EN: Dictionary = {
   switchEnabled: "auto-approve enabled.",
   switchDisabled: "auto-approve disabled.",
   switchDisplay: "display set to {0}.",
+  switchDisplayProject: "display set to {0} for this session; the project override is unchanged.",
+  switchDisplayUnsaved: "could not save display mode {0}.",
   switchRisk: "block risk set to {0}.",
   notifyApproved: "✅ Auto-approved — {0}{1}",
   notifyBlocked: "❌ Auto-approve blocked: {0}",
@@ -185,6 +189,8 @@ const ZH: Dictionary = {
   switchEnabled: "已启用 auto-approve。",
   switchDisabled: "已停用 auto-approve。",
   switchDisplay: "展示方式已设为 {0}。",
+  switchDisplayProject: "本次会话的展示方式已设为 {0}；项目配置未更改。",
+  switchDisplayUnsaved: "无法保存展示方式 {0}。",
   switchRisk: "拦截风险等级已设为 {0}。",
   notifyApproved: "✅ 自动批准 — {0}{1}",
   notifyBlocked: "❌ auto-approve 已拦截: {0}",
