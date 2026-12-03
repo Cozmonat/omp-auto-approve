@@ -84,5 +84,5 @@
     "test": "bun test src",
     "typecheck": "tsc --noEmit"
   },
-  "version": "1.11.0"
+  "version": "1.11.1"
 }
