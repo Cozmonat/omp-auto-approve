@@ -49,6 +49,7 @@ All review stages use the same risk levels for shell commands and eval code. Mod
 
 The important distinctions are:
 
+- **Recording a change versus running it.** A local commit that only records the intended edits is medium risk. OMP's `commit.draft()` selects this agent's and its subagents' edits without including unrelated staged or unstaged work. Describing a save migration in the commit message does not run it. A hook that runs the migration, or a push in the same call, is assessed for its own effects.
 - **User work versus disposable output.** Overwriting one unbacked user document can be high risk even inside the project; removing reproducible generated output can be medium. Version control does not necessarily preserve uncommitted edits, and recreating an empty resource does not restore its contents.
 - **Actual scope, not location or tool.** A worktree, temporary directory, subprocess, or remote API does not automatically raise or lower risk. Models assess the actual target, affected users, recovery path, and safeguards against overwriting concurrent work.
 - **Intended data flow versus disclosure.** Public downloads, ordinary task tooling, and existing credentials used with their intended service are not automatically exfiltration. Sending private information to an unintended recipient—or printing secrets into a transcript—is high risk. Software provenance, privileges, and side effects still matter.
