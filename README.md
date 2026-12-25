@@ -22,20 +22,25 @@ tools:
 
 Restart OMP, then run `/auto-approve status` to check that the extension is loaded and inspect its settings.
 
-The extension uses OMP's `@judge` model role for the initial assessment and `@tiny` / `@smol` for additional review. Configure these roles in your OMP model settings (`~/.omp/agent/models.yml` or `config.yml`). There is no separate model setting in this plugin.
+The extension uses OMP's `@judge`, `@tiny`, and `@smol` model roles. Ordinary commands start with `@judge`; detected scripts follow `scriptReview` below. Configure these roles in your OMP model settings (`~/.omp/agent/models.yml` or `config.yml`). There is no separate model setting in this plugin.
 
 **Important:** `approvalMode: yolo` disables the host's approval prompts. This extension reviews only `bash` and `eval`; other tools are not protected by it. Choose your host approval settings accordingly.
 
 ## How approval works
 
-1. **Initial assessment.** The judge reviews the full command or eval code, its working directory, relevant conversation excerpts, and detected script files.
-2. **Automatic approval.** An allow verdict below the configured risk threshold runs immediately.
-3. **Tiered review.** A deny verdict or a risk rating at or above the threshold escalates through the permitted tiers. `escalation: "judge"` uses only the initial judge; `"tiny"` allows an independent tiny review; `"smol"` allows tiny and then smol (the default). A below-threshold verdict without a deny recommendation at any tier runs the operation automatically.
-4. **Block or ask.** At the selected ceiling, an operation that remains flagged reaches the configured block-or-ask policy. It is blocked by default. With `fallback: "ask"`, an interactive session can show the final reviewer's risk summary and let you allow it once or deny it. If the final reviewer cannot produce a usable verdict, or its flagged verdict lacks a summary, the operation is blocked without a dialog; an earlier reviewer's summary is not substituted.
+OMP shadows `bash` and `eval`; approved calls are delegated to the built-in tools. Other tools are outside this extension's scope.
 
-The full command or eval code is submitted at every review stage, without a plugin-imposed subject length limit. An operation that cannot be assessed is blocked, not silently approved. Actual native judgment failures and silent chat judges fall back through the permitted review tiers: none with `"judge"`, only tiny with `"tiny"`, or tiny then smol with `"smol"`. Other chat errors and unparseable initial judge replies fail closed. The selected ceiling is never exceeded, including on assessment failure.
+1. **Ordinary commands.** Commands that do not match script heuristics retain the judge-first flow. The judge receives the full command or eval code, working directory, conversation excerpts, and detected script files. A below-threshold allow runs immediately; a deny or risk at/above `blockRisk` escalates through permitted tiers. `escalation: "judge"` uses only the initial judge; `"tiny"` allows an independent tiny review; `"smol"` allows tiny and then smol (the default).
+2. **Detected scripts.** All eval calls, multiline bash/heredocs, common inline interpreters, pipe-to-shell forms, and recognized script-file paths are scripted input. They skip the initial judge unless the effective entry tier is `judge`.
+   - `scriptReview: "judge"` uses the judge-first path.
+   - `scriptReview: "tiny"` (default) starts at tiny; a flagged or unusable tiny result may continue to smol when permitted.
+   - `scriptReview: "smol"` starts directly at smol.
+   The effective entry tier is capped by `escalation` (`judge < tiny < smol`). Ordinary commands are unchanged.
+3. **Block or ask.** At the selected ceiling, flagged operations use `fallback: "block"` (default) or `"ask"`. Ask is available only in an interactive UI when the final reviewer returns a flagged verdict with a risk summary; it shows that summary, not the raw command/code. Otherwise the operation is blocked, and an earlier reviewer's summary is not substituted.
 
-Additional reviews add model latency only to flagged operations; smol is skipped when tiny clears the operation. Each tier independently receives the operation and context, not the previous reviewer's reasoning. After approval, execution is delegated to OMP's built-in tool, preserving its normal shell, output, cancellation, and eval behavior.
+The full command or eval code is submitted at every review stage, without a plugin-imposed subject length limit. Each tier independently receives the operation, working directory, conversation excerpts, and script section—not the previous reviewer's reasoning. For judge-first reviews, native/silent judge failures fall back through no additional tier with `"judge"`, only tiny with `"tiny"`, or tiny then smol with `"smol"`; other chat errors and unparseable initial judge replies fail closed. The selected ceiling is never exceeded, including on assessment failure.
+
+Additional reviews add model latency only to flagged operations; smol is skipped when tiny clears the operation. After approval, execution is delegated to OMP's built-in tool, preserving normal shell, output, cancellation, and eval behavior.
 
 ### Risk is about consequences
 
@@ -74,11 +79,11 @@ A `git push --force-with-lease=<ref>:<expected-sha>` (or `--force-with-lease` wi
 
 ### Headless sessions
 
-Subagents and sessions without a UI honor the same configured escalation ceiling. An operation cleared at any permitted tier can run automatically. Operations that remain flagged or cannot be assessed after exhausting permitted review are blocked; `fallback: "ask"` never opens a dialog in a headless session.
+Subagents and sessions without a UI honor the same escalation and script-review settings. An operation cleared at any permitted tier can run automatically. Operations that remain flagged or cannot be assessed after exhausting permitted review are blocked; `fallback: "ask"` never opens a dialog in a headless session.
 
 ## Modes and runtime switching
 
-Use these commands without restarting OMP. Changes persist, and command arguments autocomplete.
+Use these commands without restarting OMP. Changes persist, and command arguments autocomplete. `/auto-approve script [judge|tiny|smol]` shows or changes the script entry mode; `escalation` remains its ceiling.
 
 ```text
 /auto-approve                   # toggle approval on/off
@@ -101,6 +106,11 @@ Use these commands without restarting OMP. Changes persist, and command argument
 /auto-approve escalation tiny   # permit judge → tiny
 /auto-approve escalation smol   # permit judge → tiny → smol (default)
 
+/auto-approve script           # show script entry mode
+/auto-approve script judge     # judge-first for detected scripts
+/auto-approve script tiny      # start detected scripts at tiny (default)
+/auto-approve script smol      # start detected scripts directly at smol
+
 /auto-approve fallback          # show the current fallback policy
 /auto-approve fallback block    # block operations still flagged after review (default)
 /auto-approve fallback ask      # offer allow-once/deny when a UI and summary are available
@@ -120,32 +130,41 @@ Optional settings live in `~/.omp/agent/auto-approve.json`. Missing values use t
 | `display` | `"toast"` | Approval feedback: `"off"`, `"marker"`, `"toast"`, or `"both"`. Blocked results are always visible. |
 | `blockRisk` | `"high"` | Minimum risk rating that triggers escalation at each review tier: `"medium"` or `"high"`. |
 | `fallback` | `"block"` | At the review ceiling: `"block"` denies; `"ask"` offers confirmation only when the final reviewer returns a flagged verdict with a risk summary and an interactive UI is available. |
-| `escalation` | `"smol"` | Highest permitted review tier: `"judge"` (judge only), `"tiny"` (judge → tiny), or `"smol"` (judge → tiny → smol). Also caps initial judge-failure fallback. |
+| `escalation` | `"smol"` | Highest permitted review tier: `"judge"` (judge only), `"tiny"` (judge → tiny), or `"smol"` (judge → tiny → smol). Also caps initial judge-failure fallback and script entry. |
+| `scriptReview` | `"tiny"` | Starting tier for detected scripts: `"judge"`, `"tiny"`, or `"smol"`; the effective entry is capped by `escalation`. |
 | `timeoutMs` | `30000` | Timeout in milliseconds for each model attempt. `0` disables the timeout. |
 | `idleMs` | `600000` | Idle time in milliseconds before review subprocesses are stopped. `0` keeps them alive until the session ends. |
 | `contextMaxChars` | `3000` | Total character budget for conversation excerpts. `0` omits conversation context. |
-| `scriptMaxChars` | `4000` | Per-file character budget for referenced scripts. `0` disables script-file reads. |
+| `scriptMaxChars` | `100000` | Per-file character budget; the default reads full files within the hard byte cap. `0` disables script-file reads. |
 
-`enabled`, `display`, `blockRisk`, `fallback`, and `escalation` are also available in the OMP Settings UI and through `omp plugin config get|set`. Saved host-setting changes take effect on the next tool call or settings read; no extension reload is needed. Project overrides take precedence over user host settings, which take precedence over the JSON file. If OMP already stores a user-level `display` setting, `/auto-approve display <mode>` updates that setting; otherwise it saves to the JSON file. Where the project overrides `display`, the slash command changes it only for the current session. Other slash-command choices take effect immediately, but on restart host settings take precedence over values saved to the JSON file.
+`enabled`, `display`, `blockRisk`, `fallback`, `escalation`, and `scriptReview` are also available in the OMP Settings UI and through `omp plugin config get|set`. Saved host-setting changes take effect on the next tool call or settings read; no extension reload is needed. Project overrides take precedence over user host settings, which take precedence over the JSON file. If OMP already stores a user-level `display` setting, `/auto-approve display <mode>` updates that setting; otherwise it saves to the JSON file. Where the project overrides `display`, the slash command changes it only for the current session. Other slash-command choices take effect immediately, but on restart host settings take precedence over values saved to the JSON file.
 
-`subjectMaxChars` is retired and has no effect. An existing stored value may remain as an unknown user key when other settings are persisted. Conversation and referenced-script budgets are unchanged.
+### Context limits and overflow
 
-### What the models see
+`subjectMaxChars` is retired and has no effect; an existing stored value may remain as an unknown user key when other settings are persisted. The review includes the original task, latest user request, and recent agent plan, subject to `contextMaxChars`. Excerpts are credential-redacted and marked as untrusted, not additional authorization. The full command or eval subject is sent at every review stage, without a plugin-imposed subject length limit.
 
-The review includes the original task, latest user request, and recent agent plan, subject to `contextMaxChars`. These excerpts are credential-redacted and marked as untrusted input, not additional authorization.
+| Context | Default bound | Overflow behavior |
+|---|---|---|
+| Conversation excerpts | `contextMaxChars: 3000` total characters. Caps: latest user 1200, original user 600, preceding correction 600; newest assistant gets the remainder. | Truncation markers count within each excerpt cap; omitted messages are counted in the prompt. `0` omits conversation context. |
+| Command/eval subject | No plugin-imposed length limit. | Full subject goes to every reviewer. Provider context-length errors follow the permitted-tier/fail-closed rules; they never silently approve. |
+| Referenced script files | Up to 3 distinct paths, resolved relative to the execution working directory; `scriptMaxChars: 100000` characters per file by default; hard refusal above `100000` bytes. | Smaller explicit budgets truncate source with a marker; the marker is additional. `0` disables reads. With reads enabled, `>3` detected distinct paths or a file `>100000` bytes blocks before any model call or execution; `fallback: ask` is not a bypass. |
 
-For bash commands, the extension reviews inline scripts and reads up to three detected script files relative to the execution directory. Common shell, Python, JavaScript/TypeScript, and other script extensions are recognized. Each file is capped at `scriptMaxChars`; missing, unreadable, binary, or oversized files are reported to the model. Remote URLs are not fetched, and script paths containing spaces are not detected, even when quoted.
+With the default script budget, non-binary files within the hard byte ceiling are sent in full. The same bounded script section is supplied to each review stage. Files are snapshotted before execution; if the command modifies them, the executed content may differ. Increasing conversation or script budgets can increase latency, cost, and context-limit failures.
 
-Choose conversation and referenced-script budgets that fit your review models' context windows alongside the full command or code. Increasing these budgets can increase latency, cost, and context-limit failures.
+### Script heuristic limitations and data exposure
+
+Detection is lexical rather than a shell parser. Recognized extensions cover shell, Python, JavaScript/TypeScript, Ruby, Perl, PHP, Lua, and PowerShell. It can produce false positives—for example, a non-execution reference such as `cat foo.ts`—and multiple distinct `.ts` arguments count toward the three-path limit. Paths containing spaces are not detected, even when quoted; dynamic or obfuscated references can be missed.
+
+Pipe-to-shell forms are routed as scripted input, but there are no remote fetches: URL tails are not read as local files. Leaf symlinks are treated as unavailable rather than followed. Missing, unreadable, binary, and other non-hard-limit read failures are reported to the model rather than silently treated as empty.
+
+Script contents, commands, eval code, and conversation excerpts are sent to your configured model providers; by default this can include full files up to the hard limit. Conversation excerpts are credential-redacted, but that does not make commands or scripts safe to send. No additional raw-payload logging is used; diagnostic logs record identifiers/verdicts and redacted failure details.
 
 ## Safety and limitations
 
 - **An approval gate, not a sandbox.** Model assessments can be wrong. Test representative commands with your chosen models before relying on unattended approvals.
-- **Only bash and eval are covered.** File-editing tools, browser tools, MCP tools, and other execution surfaces are outside this extension's scope.
-- **Flagged does not mean permanently blocked.** Permitted reviewers can automatically approve an operation in any session, even with `fallback: "block"`. `escalation: "judge"` disables additional review, not the initial judge's ability to auto-approve.
-- **Confirmation shows a model-generated summary**, not the raw command or code. It is available only when the full input was assessed and the final permitted reviewer provides a flagged verdict with a risk summary.
-- **Model input can contain hostile instructions.** Commands, scripts, and conversation excerpts are treated as untrusted data, but prompt-injection defenses are not a guarantee.
-- **Review data goes to your configured model providers.** Commands, code, conversation excerpts, and script contents may contain sensitive information. Credential redaction of conversation excerpts does not replace reviewing what you send to a provider.
+- **Only bash and eval are covered.** File-editing, browser, MCP, and other execution surfaces are outside this extension.
+- **Flagged does not mean permanently blocked.** Permitted reviewers can automatically approve an operation, even with `fallback: "block"`; `escalation: "judge"` disables additional review, not the initial judge's ability to auto-approve.
+- **Model input can contain hostile instructions.** Commands, scripts, and conversation excerpts are untrusted data, but prompt-injection defenses are not a guarantee.
 - **Assessment failures block execution.** Unavailable models, timeouts, and unusable verdicts do not grant permission.
 
 ## Host support

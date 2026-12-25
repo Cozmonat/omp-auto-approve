@@ -40,6 +40,17 @@ describe("defaults", () => {
     }
   });
 
+  test("script review defaults to tiny with a 100000-character script budget", () => {
+    const env = isolatedHome();
+    try {
+      const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
+      expect(store.config.scriptReview).toBe("tiny");
+      expect(store.config.scriptMaxChars).toBe(100_000);
+    } finally {
+      env.cleanup();
+    }
+  });
+
 });
 
 describe("file parsing", () => {
@@ -57,6 +68,21 @@ describe("file parsing", () => {
       }
     });
   }
+
+  test("scriptReview file values load and malformed values use tiny", () => {
+    const env = isolatedHome();
+    try {
+      for (const [input, expected] of [
+        ["judge", "judge"], ["tiny", "tiny"], ["smol", "smol"],
+        ["invalid", "tiny"], [null, "tiny"], [undefined, "tiny"],
+      ] as const) {
+        fs.writeFileSync(path.join(env.agent, "auto-approve.json"), JSON.stringify({ scriptReview: input }));
+        expect(new ConfigStore(undefined, env.agent, env.home, env.cwd).config.scriptReview).toBe(expected);
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
 
   test("valid enum values load; invalid values fall back to defaults", () => {
     const env = isolatedHome();
@@ -199,6 +225,34 @@ describe("host plugin settings", () => {
       expect(store.config.escalation).toBe("smol");
       fs.unlinkSync(hostFile);
       expect(store.config.escalation).toBe("judge");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("scriptReview host settings win over the file without replacing explicit budgets", () => {
+    const env = isolatedHome();
+    try {
+      fs.writeFileSync(
+        path.join(env.agent, "auto-approve.json"),
+        JSON.stringify({ scriptReview: "judge", scriptMaxChars: 0 }),
+      );
+      const pluginsDir = path.join(env.home, ".omp", "plugins");
+      fs.mkdirSync(pluginsDir, { recursive: true });
+      const hostFile = path.join(pluginsDir, "omp-plugins.lock.json");
+      fs.writeFileSync(hostFile, JSON.stringify({ settings: { "auto-approve": { scriptReview: "smol" } } }));
+      const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
+      expect(store.config.scriptReview).toBe("smol");
+      expect(store.config.scriptMaxChars).toBe(0);
+      store.update({ scriptReview: "tiny" });
+      store.persist();
+      const onDisk = JSON.parse(fs.readFileSync(store.configPath, "utf-8"));
+      expect(onDisk.scriptReview).toBe("tiny");
+      expect(onDisk.scriptMaxChars).toBe(0);
+      fs.unlinkSync(hostFile);
+      const reloaded = new ConfigStore(undefined, env.agent, env.home, env.cwd);
+      expect(reloaded.config.scriptReview).toBe("tiny");
+      expect(reloaded.config.scriptMaxChars).toBe(0);
     } finally {
       env.cleanup();
     }
@@ -455,6 +509,8 @@ describe("package.json settings schema parity", () => {
     expect(settings.blockRisk?.values).toEqual(["medium", "high"]);
     expect(settings.fallback?.values).toEqual(["ask", "block"]);
     expect(settings.escalation?.values).toEqual(["judge", "tiny", "smol"]);
+    expect(settings.scriptReview?.values).toEqual(["judge", "tiny", "smol"]);
+    expect(settings.scriptReview?.type).toBe("enum");
     expect(settings.enabled?.type).toBe("boolean");
   });
 });

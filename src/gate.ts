@@ -8,7 +8,8 @@
  * resolves to a System One backend, else on the judge model through the
  * persistent RPC child (judge.ts). A failed native judgment, or a chat
  * judge that produces no output, falls back through the permitted tiers
- * while retaining a lane warning. Below the threshold the call delegates
+ * while retaining a lane warning. Scripts can start at a review tier
+ * instead, bounded by the same ceiling. Below the threshold the call delegates
  * to the native tool via ctx.invokeTool (inheriting shell path resolution,
  * env hardening, PTY and output truncation for bash; in-process execution
  * for eval). Flagged operations receive independent reviews up to the
@@ -40,7 +41,7 @@ import {
 } from "./judge";
 import { assessNative, buildNativeJudgment, type NativeJudge } from "./native-judge";
 import { SessionContextGatherer } from "./context";
-import { collectScriptContents, formatScriptSection } from "./scripts";
+import { formatScriptSection, inspectScripts } from "./scripts";
 import { displaySurfaces } from "./config";
 import type { AutoApproveConfig, ConfigStore } from "./config";
 import type { I18n } from "./i18n";
@@ -248,7 +249,8 @@ export class ToolGate {
     const { config, i18n: t, logger } = this.deps;
     const spec = this.spec;
     const log = (message: string) => logger.log(`${spec.name}: ${message}`);
-    const cfg: AutoApproveConfig = config.config;
+    // ConfigStore updates its object in place; keep one policy for this call.
+    const cfg: Readonly<AutoApproveConfig> = { ...config.config };
 
     const subject = spec.extractSubject(params);
     const subjectInfo = spec.subject(params);
@@ -288,126 +290,77 @@ export class ToolGate {
     }
   }
 
-  /** The assessment pipeline: first-pass verdict, judge-lane fallback,
-   *  deep review, optional confirmation, then delegation or denial. */
+  /** The assessment pipeline: script or judge review, optional confirmation,
+   *  then delegation or denial. */
   private async assessAndRun(
     params: unknown,
     signal: AbortSignal | undefined,
     onUpdate: ToolUpdateCallback,
     ctx: ExtensionCtx,
-    cfg: AutoApproveConfig,
+    cfg: Readonly<AutoApproveConfig>,
     status: GateStatus,
     subject: string,
     subjectInfo: SubjectInfo,
   ): Promise<AgentToolResult> {
-    const { i18n: t, logger, invoker } = this.deps;
+    const { i18n: t, logger, deepInvoker } = this.deps;
     const spec = this.spec;
     const log = (message: string) => logger.log(`${spec.name}: ${message}`);
-    const surfaces = displaySurfaces(cfg);
-    // The prompts must describe where the subject executes: a per-call
-    // `cwd` param (bash) wins over the session cwd — delegate() runs the
-    // native tool with the original params, so relative paths resolve
-    // against params.cwd, not the session root. Eval code runs in the
-    // session process, so it always resolves against the session cwd.
-    const execCwd = spec.executionCwd(params, ctx.cwd);
-    // Compact conversation excerpts as untrusted background: the models judge
-    // WHY the subject runs, not just what it does. "" when there is no
-    // session history or the budget is 0 (subject-only judgement).
-    const contextSection = this.deps.contextGatherer.section(ctx, cfg.contextMaxChars);
-    // Referenced script files are read so every tier judges what the subject
-    // actually executes; multi-line inline scripts are covered by the rubric.
-    const scriptSection = this.scriptSection(subject, execCwd, cfg);
-    // Stage 1 runs natively when the host's `judge` role resolves to a
-    // System One judgment backend; otherwise on the RPC chat judge.
-    const lane = await this.deps.nativeJudge.resolve(ctx);
-    let outcome: JudgeOutcome;
-    if (lane) {
-      outcome = await assessNative(
-        lane,
-        buildNativeJudgment(subject, {
-          cwd: execCwd,
-          context: contextSection,
-          script: scriptSection,
-          subject: subjectInfo,
-        }),
-        { timeoutMs: cfg.timeoutMs, signal },
-        logger,
-      );
-    } else {
-      try {
-        outcome = await invoker.assess(
-          JUDGE_MODEL,
-          buildJudgePrompt(subject, execCwd, contextSection, scriptSection, subjectInfo),
-          { timeoutMs: cfg.timeoutMs, signal },
-        );
-      } catch (e) {
-        // assess() classifies all known failure paths; this guard keeps an
-        // unexpected throw from escaping the tool handler as an unclassified
-        // crash.
-        const message = e instanceof Error ? e.message : String(e);
-        log(`judge assess threw (${message})`);
-        outcome = { kind: "error", reason: message, category: "protocol" };
-      }
-    }
+    if (signal?.aborted) return this.aborted();
 
-    // Interrupted while analyzing → abort, no decision.
-    if (signal?.aborted) {
+    // Bash resolves relative paths against params.cwd; eval uses the session cwd.
+    const cwd = spec.executionCwd(params, ctx.cwd);
+    const scripts = inspectScripts(subject, { cwd, maxChars: cfg.scriptMaxChars, logger });
+    if (scripts.overflow) {
+      const reason = scripts.overflow;
+      if (ctx.hasUI) this.notify(ctx, t.format("notifyBlocked", reason), "warning");
+      const text = t.format("deniedScriptOverflow", reason);
+      return this.textError(ctx.hasUI ? text : text + t.format("headlessNote"), {
+        blocked: true,
+        reason,
+        executed: false,
+        ...(ctx.hasUI ? {} : { headless: true }),
+      });
+    }
+    if (scripts.contents.length > 0) {
+      log(`script analysis: ${scripts.contents.length} referenced file(s) sent to the prompts`);
+    }
+    const inputs = {
+      cwd,
+      context: this.deps.contextGatherer.section(ctx, cfg.contextMaxChars),
+      script: formatScriptSection(scripts.contents),
+      timeoutMs: cfg.timeoutMs,
+      escalation: cfg.escalation,
+      signal,
+      subject: subjectInfo,
+    };
+    const scriptEntry = cfg.escalation !== "judge" && cfg.scriptReview !== "judge"
+      && (subjectInfo.kind === "eval" || scripts.detected)
+      ? cfg.scriptReview
+      : undefined;
+    let deep: DeepAnalysis | null = null;
+    const judged = scriptEntry ? undefined : await this.assessJudge(subject, inputs, ctx);
+    if (scriptEntry) {
+      deep = await runDeepAnalysis(deepInvoker, subject, {
+        ...inputs, blockRisk: cfg.blockRisk, scriptEntry,
+      }, logger);
+    }
+    const outcome = judged?.outcome;
+    if (signal?.aborted || (outcome?.kind === "error" && outcome.category === "abort")) {
       log("aborted during assessment");
-      return { content: [{ type: "text", text: "(aborted)" }], details: { aborted: true } };
-    }
-    // An explicit abort of the judge request classifies as an abort, not
-    // as a judge failure.
-    if (outcome.kind === "error" && outcome.category === "abort") {
-      log("assessment aborted by signal");
-      return { content: [{ type: "text", text: "(aborted)" }], details: { aborted: true } };
+      return this.aborted();
     }
 
-    // A broken stage-1 lane (not the command) falls back through permitted
-    // tiers re-running the judge's chat prompt and JSON verdict
-    // contract, and keeps warning that the lane failed:
-    //  - "native": the native judgment failed (provider error, timeout, no
-    //    usable answer).  The chat @judge is skipped — it would resolve to
-    //    the same judgment-only model and return no text.
-    //  - "silent": the chat judge produced no output at all.
-    // An unparseable chat reply or a chat-child failure keeps failing closed.
-    let laneFailure: "native" | "silent" | undefined;
-    if (outcome.kind !== "verdict") {
-      if (lane) laneFailure = "native";
-      else if (outcome.kind === "empty" && outcome.reason !== "unparseable verdict") laneFailure = "silent";
-    }
-    let fallbackModel: string | undefined;
-    if (laneFailure && outcome.kind !== "verdict" && cfg.escalation !== "judge") {
-      log(
-        `${laneFailure === "native" ? "native judge failed" : "judge silent"} (${outcome.reason}); falling back to ${ESCALATION_MODELS[cfg.escalation].join(", ")}`,
-      );
-      const fallback = await runJudgeFallback(
-        invoker,
-        subject,
-        { cwd: execCwd, context: contextSection, script: scriptSection, timeoutMs: cfg.timeoutMs, escalation: cfg.escalation, signal, subject: subjectInfo },
-        logger,
-      );
-      if (signal?.aborted) {
-        log("aborted during judge fallback");
-        return { content: [{ type: "text", text: "(aborted)" }], details: { aborted: true } };
-      }
-      if (fallback) {
-        outcome = { kind: "verdict", verdict: fallback.verdict };
-        fallbackModel = fallback.model;
-        log(`fallback verdict from ${fallback.model}`);
-      } else {
-        log("judge fallback produced no usable verdict; failing closed");
-      }
-    }
-
-    const verdict = outcome.kind === "verdict" ? outcome.verdict : null;
+    const verdict = outcome ? (outcome.kind === "verdict" ? outcome.verdict : null) : deep?.verdict ?? null;
     const decision = decide(verdict, cfg.blockRisk);
-    log(`decision=${decision.verdict} reason=${decision.reason} outcome=${outcome.kind}`);
+    log(`decision=${decision.verdict} reason=${decision.reason} outcome=${outcome?.kind ?? "script-review"}`);
 
     // Keep judge-lane diagnostics on the selected approval surface instead
     // of forcing a toast in marker/off mode. Blocked verdicts still toast.
+    const laneFailure = judged?.laneFailure;
     const laneNote = laneFailure
-      ? t.format(laneFailure === "native" ? "notifyNativeFailed" : "notifyJudgeSilent", fallbackModel ?? "")
+      ? t.format(laneFailure === "native" ? "notifyNativeFailed" : "notifyJudgeSilent", judged?.fallbackModel ?? "")
       : undefined;
+    const surfaces = displaySurfaces(cfg);
     const showApproval = (label: string, summary: string | undefined): void => {
       const suffix = summary ? `: ${summary}` : "";
       if (surfaces.marker) {
@@ -432,22 +385,14 @@ export class ToolGate {
     // Review only up to the configured ceiling. A clear can approve early;
     // only the selected final assessment may supply a confirmation summary.
     const canAsk = cfg.fallback === "ask" && ctx.hasUI;
-    const deepEscalation = outcome.kind === "verdict" && cfg.escalation !== "judge";
-    if (outcome.kind !== "verdict") {
+    if (outcome && outcome.kind !== "verdict") {
       log(`first pass produced no verdict (outcome=${outcome.kind}); blocking without deep analysis`);
     }
-    let deep: DeepAnalysis | null = null;
-    if (deepEscalation) {
-      const { deepInvoker } = this.deps;
-      deep = await runDeepAnalysis(
-        deepInvoker,
-        subject,
-        { cwd: execCwd, context: contextSection, script: scriptSection, timeoutMs: cfg.timeoutMs, blockRisk: cfg.blockRisk, escalation: cfg.escalation, signal, subject: subjectInfo },
-        logger,
-      );
+    if (outcome?.kind === "verdict" && cfg.escalation !== "judge") {
+      deep = await runDeepAnalysis(deepInvoker, subject, { ...inputs, blockRisk: cfg.blockRisk }, logger);
       if (signal?.aborted) {
         log("aborted during deep analysis");
-        return { content: [{ type: "text", text: "(aborted)" }], details: { aborted: true } };
+        return this.aborted();
       }
       const deepDecision = decide(deep?.verdict ?? null, cfg.blockRisk);
       if (deepDecision.verdict === "allow") {
@@ -458,7 +403,11 @@ export class ToolGate {
         return this.delegate(params, signal, onUpdate, ctx);
       }
     }
-    const reviewVerdict = cfg.escalation === "judge" ? verdict : deep?.verdict;
+    const reviewVerdict = !outcome || cfg.escalation === "judge" ? verdict : deep?.verdict;
+    const reviewDetails = deep && {
+      deepModel: deep.model,
+      ...(outcome ? { analysis: deep.text } : {}),
+    };
     if (canAsk && reviewVerdict?.summary) {
       // Only a usable model-generated summary appears in the dialog.
       // Without one, the hidden command cannot be reviewed by the user.
@@ -468,7 +417,7 @@ export class ToolGate {
         // Interrupted after approval → do not execute.
         if (signal?.aborted) {
           log("aborted after user approval, not executing");
-          return { content: [{ type: "text", text: "(aborted)" }], details: { aborted: true } };
+          return this.aborted();
         }
         showApproval(t.format("riskUser"), verdict?.summary);
         log("user approved, delegating to native");
@@ -481,44 +430,102 @@ export class ToolGate {
         reason: "user-denied",
         executed: false,
         ...(verdict?.risk ? { risk: verdict.risk } : {}),
-        ...(deep ? { analysis: deep.text, deepModel: deep.model } : {}),
+        ...reviewDetails,
       });
     }
-    // A failed stage-1 lane keeps its lane reason on the user-facing
-    // surfaces (the operator must fix the judge lane); the model-facing
-    // denial text below still carries the fallback verdict's reason when
-    // one exists.
-    const reasonText =
-      laneFailure
-        ? t.format(laneFailure === "native" ? "reasonNativeFailed" : "reasonJudgeSilent")
-        : blockReasonText(t, decision.reason, verdict, outcome);
-    // A deep review that also flagged the subject is named in the denial, so
-    // the agent knows a second model confirmed the risk.  The template ends
-    // the sentence itself, so the summary's own final punctuation is dropped;
-    // the summary is model output fed back to the agent, so it is bounded.
+    // A model summary fed back to the agent is bounded. The denial text ends
+    // the sentence itself, so remove the summary's own terminal punctuation.
     const trimmed = deep?.verdict?.summary?.replace(/[.!?。]+$/u, "");
     const deepSummary =
       trimmed && trimmed.length > DEEP_SUMMARY_MAX_CHARS ? `${trimmed.slice(0, DEEP_SUMMARY_MAX_CHARS)}…` : trimmed;
-    const deepNote = deep?.verdict
-      ? t.format("deniedDeepConfirmed", deep.model, deepSummary ? `: ${deepSummary}` : "")
-      : "";
+    const summarySuffix = deepSummary ? `: ${deepSummary}` : "";
+    let reasonText: string;
+    let denialText: string;
+    if (outcome) {
+      // Preserve judge-lane diagnostics only when the judge lane ran.
+      reasonText = laneFailure
+        ? t.format(laneFailure === "native" ? "reasonNativeFailed" : "reasonJudgeSilent")
+        : blockReasonText(t, decision.reason, verdict, outcome);
+      const deepNote = deep?.verdict ? t.format("deniedDeepConfirmed", deep.model, summarySuffix) : "";
+      denialText = this.denialText(t, decision.reason, verdict, outcome, ctx.hasUI, deepNote);
+    } else {
+      reasonText = deep?.verdict
+        ? t.format("deniedScriptRisk", deep.model, summarySuffix)
+        : t.format("deniedScriptUnavailable");
+      denialText = ctx.hasUI ? reasonText : reasonText + t.format("headlessNote");
+    }
     if (deep) {
       log(`deep analysis (${deep.model}) did not clear the subject (risk=${deep.verdict?.risk ?? "unknown"}); blocking`);
     }
-    const denialText = this.denialText(t, decision.reason, verdict, outcome, ctx.hasUI, deepNote);
     if (ctx.hasUI) {
       this.notify(ctx, t.format("notifyBlocked", reasonText), "warning");
     }
+    const finding = outcome ? verdict?.summary : deepSummary;
     return this.textError(denialText, {
       blocked: true,
       reason: decision.reason,
       executed: false,
       ...(ctx.hasUI ? {} : { headless: true }),
       ...(verdict?.risk ? { risk: verdict.risk } : {}),
-      ...(verdict?.summary ? { finding: verdict.summary } : {}),
-      ...(outcome.kind === "error" ? { category: outcome.category } : {}),
-      ...(deep ? { analysis: deep.text, deepModel: deep.model } : {}),
+      ...(finding ? { finding } : {}),
+      ...(outcome?.kind === "error" ? { category: outcome.category } : {}),
+      ...reviewDetails,
     });
+  }
+
+  /** Assess with the host judge, using its existing fallback for a broken
+   *  native lane or silent chat lane. Script-first review never enters here. */
+  private async assessJudge(subject: string, inputs: Parameters<typeof runJudgeFallback>[2], ctx: ExtensionCtx) {
+    const { invoker, logger } = this.deps;
+    const { cwd, context, script, timeoutMs, escalation, signal } = inputs;
+    const log = (message: string) => logger.log(`${this.spec.name}: ${message}`);
+    const lane = await this.deps.nativeJudge.resolve(ctx);
+    let outcome: JudgeOutcome;
+    if (lane) {
+      outcome = await assessNative(
+        lane,
+        buildNativeJudgment(subject, { cwd, context, script, subject: inputs.subject }),
+        { timeoutMs, signal },
+        logger,
+      );
+    } else {
+      try {
+        outcome = await invoker.assess(
+          JUDGE_MODEL,
+          buildJudgePrompt(subject, cwd, context, script, inputs.subject),
+          { timeoutMs, signal },
+        );
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        log(`judge assess threw (${message})`);
+        outcome = { kind: "error", reason: message, category: "protocol" };
+      }
+    }
+    if (signal?.aborted || (outcome.kind === "error" && outcome.category === "abort")) return { outcome };
+
+    // A failed native judge would resolve to the same model in chat mode.
+    // An unparseable chat reply or child failure still fails closed.
+    let laneFailure: "native" | "silent" | undefined;
+    let fallbackModel: string | undefined;
+    if (outcome.kind !== "verdict") {
+      if (lane) laneFailure = "native";
+      else if (outcome.kind === "empty" && outcome.reason !== "unparseable verdict") laneFailure = "silent";
+      if (laneFailure && escalation !== "judge") {
+        log(
+          `${laneFailure === "native" ? "native judge failed" : "judge silent"} (${outcome.reason}); falling back to ${ESCALATION_MODELS[escalation].join(", ")}`,
+        );
+        const fallback = await runJudgeFallback(invoker, subject, inputs, logger);
+        if (signal?.aborted) return { outcome };
+        if (fallback) {
+          outcome = { kind: "verdict", verdict: fallback.verdict };
+          fallbackModel = fallback.model;
+          log(`fallback verdict from ${fallback.model}`);
+        } else {
+          log("judge fallback produced no usable verdict; failing closed");
+        }
+      }
+    }
+    return { outcome, laneFailure, fallbackModel };
   }
 
   /** The user-approval dialog: two-choice select when the host offers
@@ -623,15 +630,8 @@ export class ToolGate {
     return hasUI ? text : text + t.format("headlessNote");
   }
 
-  /** Build the referenced-script contents section for the prompts.  The
-   *  per-file budget comes from config (0 disables file reads); failures
-   *  degrade to per-file notes, never to a tool-call crash. */
-  private scriptSection(subject: string, cwd: string | undefined, cfg: AutoApproveConfig): string {
-    const contents = collectScriptContents(subject, { cwd, maxChars: cfg.scriptMaxChars, logger: this.deps.logger });
-    if (contents.length > 0) {
-      this.deps.logger.log(`${this.spec.name}: script analysis: ${contents.length} referenced file(s) sent to the prompts`);
-    }
-    return formatScriptSection(contents);
+  private aborted(): AgentToolResult {
+    return { content: [{ type: "text", text: "(aborted)" }], details: { aborted: true } };
   }
 
   /** Run the native tool with the original params. */

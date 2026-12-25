@@ -29,6 +29,7 @@ describe("ModeManager", () => {
     expect(manager.isEnabled()).toBe(true);
     expect(manager.getBlockRisk()).toBe("high");
     expect(manager.getFallback()).toBe("block");
+    expect(manager.getScriptReview()).toBe("tiny");
   });
 
   test("setEnabled applies and persists only the enabled key", () => {
@@ -71,13 +72,38 @@ describe("ModeManager", () => {
     expect(new ConfigStore(undefined, path.join(tmp, "agent"), tmp, tmp).config.escalation).toBe("smol");
   });
 
+  test("script review switches validate and persist only the selected key through reloads", () => {
+    for (const level of ["judge", "tiny", "smol"] as const) {
+      manager.setScriptReview(level);
+      expect(manager.getScriptReview()).toBe(level);
+      expect(JSON.parse(fs.readFileSync(store.configPath, "utf-8"))).toEqual({ scriptReview: level });
+      const reloaded = new ModeManager(new ConfigStore(undefined, path.join(tmp, "agent"), tmp, tmp));
+      expect(reloaded.getScriptReview()).toBe(level);
+    }
+    expect(() => manager.setScriptReview("unlimited")).toThrow();
+    expect(JSON.parse(fs.readFileSync(store.configPath, "utf-8"))).toEqual({ scriptReview: "smol" });
+  });
+
+  test("script review persistence preserves an explicit script budget", () => {
+    fs.mkdirSync(path.join(tmp, "agent"), { recursive: true });
+    fs.writeFileSync(store.configPath, JSON.stringify({ scriptMaxChars: 0 }));
+    const reloaded = new ModeManager(new ConfigStore(undefined, path.join(tmp, "agent"), tmp, tmp));
+    reloaded.setScriptReview("smol");
+    expect(JSON.parse(fs.readFileSync(store.configPath, "utf-8"))).toEqual({
+      scriptMaxChars: 0,
+      scriptReview: "smol",
+    });
+  });
+
   test("invalid enum values are rejected before touching state or disk", () => {
     expect(() => manager.setDisplay("loud")).toThrow();
     expect(() => manager.setBlockRisk("critical" as never)).toThrow();
     expect(() => manager.setFallback("loud")).toThrow();
+    expect(() => manager.setScriptReview("loud")).toThrow();
     expect(manager.getDisplay()).toBe("toast");
     expect(manager.getBlockRisk()).toBe("high");
     expect(manager.getFallback()).toBe("block");
+    expect(manager.getScriptReview()).toBe("tiny");
     expect(fs.existsSync(store.configPath)).toBe(false); // nothing persisted
   });
 

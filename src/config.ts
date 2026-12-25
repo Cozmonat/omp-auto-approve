@@ -20,7 +20,7 @@ export type DisplayMode = "off" | "marker" | "toast" | "both";
 export type BlockRisk = "medium" | "high";
 /** Policy for crossed risk thresholds and unusable verdicts. */
 export type FallbackMode = "ask" | "block";
-/** Highest model tier permitted for assessment and escalation. */
+/** Model tier used for review routing and escalation. */
 export type EscalationLevel = "judge" | "tiny" | "smol";
 
 export interface AutoApproveConfig {
@@ -37,6 +37,8 @@ export interface AutoApproveConfig {
   fallback: FallbackMode;
   /** Highest permitted review tier. Default smol preserves full escalation. */
   escalation: EscalationLevel;
+  /** Script entry starting tier; bounded by the general escalation ceiling. */
+  scriptReview: EscalationLevel;
   /** Per-assessment window in ms. 0 = no timeout. Default 30s. */
   timeoutMs: number;
   /** Idle lifetime of the persistent judge child, in ms.
@@ -48,9 +50,9 @@ export interface AutoApproveConfig {
    *  0 = command-only judgement (no conversation context).  Default 3000. */
   contextMaxChars: number;
   /** Budget for script analysis: max characters of each referenced script
-   *  file's contents sent to the judge prompts, so the models judge what
+   *  file's contents sent to review prompts, so the models assess what
    *  a script the command runs actually does. 0 = no script files read.
-   *  Default 4000. */
+   *  Default 100000. */
   scriptMaxChars: number;
 }
 
@@ -60,10 +62,11 @@ export const DEFAULT_CONFIG: AutoApproveConfig = {
   blockRisk: "high",
   fallback: "block",
   escalation: "smol",
+  scriptReview: "tiny",
   timeoutMs: 30_000,
   idleMs: 600_000,
   contextMaxChars: 3_000,
-  scriptMaxChars: 4_000,
+  scriptMaxChars: 100_000,
 };
 
 /** Merge user config over defaults; every key falls back to its default
@@ -79,6 +82,8 @@ export function mergeConfig(user: unknown): AutoApproveConfig {
     fallback: u.fallback === "ask" || u.fallback === "block" ? u.fallback : DEFAULT_CONFIG.fallback,
     escalation: u.escalation === "judge" || u.escalation === "tiny" || u.escalation === "smol"
       ? u.escalation : DEFAULT_CONFIG.escalation,
+    scriptReview: u.scriptReview === "judge" || u.scriptReview === "tiny" || u.scriptReview === "smol"
+      ? u.scriptReview : DEFAULT_CONFIG.scriptReview,
     timeoutMs: typeof u.timeoutMs === "number" && u.timeoutMs >= 0 ? u.timeoutMs : DEFAULT_CONFIG.timeoutMs,
     idleMs: typeof u.idleMs === "number" && u.idleMs >= 0 ? u.idleMs : DEFAULT_CONFIG.idleMs,
     contextMaxChars:
@@ -115,7 +120,7 @@ async function writeHostDisplay(display: DisplayMode, lockfile: string): Promise
 
 /** Setting keys this plugin honors from OMP's plugin-settings stores.
  *  Must stay in sync with the `omp.settings` schema in package.json. */
-export const HOST_SETTING_KEYS: readonly string[] = ["enabled", "display", "blockRisk", "fallback", "escalation"];
+export const HOST_SETTING_KEYS: readonly string[] = ["enabled", "display", "blockRisk", "fallback", "escalation", "scriptReview"];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -199,6 +204,10 @@ function applyHostSettings(
     config.escalation = host.escalation;
     applied.push("escalation");
   }
+  if (host.scriptReview === "judge" || host.scriptReview === "tiny" || host.scriptReview === "smol") {
+    config.scriptReview = host.scriptReview;
+    applied.push("scriptReview");
+  }
   if (applied.length > 0) logger?.log(`host plugin settings applied: ${applied.join(", ")}`);
   return config;
 }
@@ -229,7 +238,7 @@ export function getConfigDir(): string {
 
 /** Keys that may be changed at runtime (written back to disk on persist). */
 const PERSISTABLE_KEYS: readonly (keyof AutoApproveConfig)[] = [
-  "enabled", "display", "blockRisk", "fallback", "escalation",
+  "enabled", "display", "blockRisk", "fallback", "escalation", "scriptReview",
 ];
 
 /**

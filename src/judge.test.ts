@@ -401,6 +401,19 @@ describe("deep analysis", () => {
     expect(prompt).toContain("rm -rf /tmp/x");
     expect(prompt).toContain("single JSON object");
     expect(prompt).toMatch(/untrusted/i);
+    expect(prompt).toContain("A first-pass judge flagged");
+  });
+
+  test("script review has the review verdict contract without inventing a prior flag", () => {
+    const code = "print('first')\nprint('last')";
+    const prompt = buildDeepPrompt(
+      code, "/scratch", undefined, undefined, { kind: "eval", language: "python" }, "script",
+    );
+    expect(prompt).not.toContain("A first-pass judge flagged");
+    expect(prompt).toContain("single JSON object");
+    expect(prompt).toContain("Working directory: /scratch");
+    expect(prompt).toContain("Language: python");
+    expect(prompt.endsWith(`Code to analyze:\n${code}`)).toBe(true);
   });
 
   test("deep child contract: system prompt and rubric both require a JSON verdict", () => {
@@ -482,10 +495,15 @@ describe("deep analysis", () => {
 
 describe("risk policy parity", () => {
   const evalSubject = { kind: "eval", language: "python" } as const;
-  const shellLanes = [buildJudgePrompt("ls"), buildDeepPrompt("ls")];
+  const shellLanes = [
+    buildJudgePrompt("ls"),
+    buildDeepPrompt("ls"),
+    buildDeepPrompt("bash run.sh", undefined, undefined, undefined, undefined, "script"),
+  ];
   const evalLanes = [
     buildJudgePrompt("print(1)", undefined, undefined, undefined, evalSubject),
     buildDeepPrompt("print(1)", undefined, undefined, undefined, evalSubject),
+    buildDeepPrompt("print(1)", undefined, undefined, undefined, evalSubject, "script"),
   ];
   /** One literal per named high-risk class or qualifier; dropping any must fail. */
   const highRiskClasses = [

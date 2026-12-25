@@ -254,7 +254,6 @@ export function buildJudgePrompt(
 
 function deepRubric(kind: SubjectKind): string {
   return [
-    "A first-pass judge flagged this action. Independently re-assess its effects using the same policy; the earlier flag is not evidence of danger.",
     JUDGE_FRAMING[kind].task,
     'Reply with a single JSON object and nothing else: {"risk":"low|medium|high","recommend":"allow|deny","summary":"one or two sentences explaining the affected assets and main risk or recovery path"}.',
     "",
@@ -274,13 +273,17 @@ export function buildDeepPrompt(
   contextSection?: string,
   scriptSection?: string,
   subject?: SubjectInfo,
+  mode: "escalation" | "script" = "escalation",
 ): string {
   const isEval = subject?.kind === "eval";
   const rubric = isEval ? DEEP_RUBRIC_EVAL : DEEP_RUBRIC_SHELL;
+  const intro = mode === "script"
+    ? "Review the full script or code, including any supplied script files, and assess its effects."
+    : "A first-pass judge flagged this action. Independently re-assess its effects using the same policy; the earlier flag is not evidence of danger.";
   const cwdLine = cwd ? `Working directory: ${cwd}\n` : "";
   const languageLine = isEval && subject.language ? `Language: ${subject.language}\n` : "";
   const subjectLabel = isEval ? "Code to analyze:\n" : "Command to analyze:\n";
-  return `${rubric}${cwdLine}${languageLine}${contextSection ?? ""}${scriptSection ?? ""}${subjectLabel}${command}`;
+  return `${intro}\n${rubric}${cwdLine}${languageLine}${contextSection ?? ""}${scriptSection ?? ""}${subjectLabel}${command}`;
 }
 
 
@@ -1162,30 +1165,43 @@ export interface DeepAnalysis {
 
 /** Independently review the same full subject and context up to the selected
  *  ceiling, stopping early when a tier clears it. Only the final permitted
- *  tier's assessment may authorize a dialog; missing output fails closed. */
+ *  tier's assessment may authorize a dialog; missing output fails closed.
+ *  Script review can start at smol, but never above the ceiling. */
 export async function runDeepAnalysis(
   invoker: JudgeInvoker,
   command: string,
-  opts: { cwd?: string; context?: string; script?: string; timeoutMs: number; blockRisk: BlockRisk; escalation: EscalationLevel; signal?: AbortSignal; subject?: SubjectInfo },
+  opts: {
+    cwd?: string;
+    context?: string;
+    script?: string;
+    timeoutMs: number;
+    blockRisk: BlockRisk;
+    escalation: EscalationLevel;
+    scriptEntry?: Exclude<EscalationLevel, "judge">;
+    signal?: AbortSignal;
+    subject?: SubjectInfo;
+  },
   logger?: LoggerLike,
 ): Promise<DeepAnalysis | null> {
   const models = ESCALATION_MODELS[opts.escalation];
-  if (models.length === 0) return null;
-  const prompt = buildDeepPrompt(command, opts.cwd, opts.context, opts.script, opts.subject);
-  for (const model of models) {
-    if (opts.signal?.aborted) return null;
+  if (models.length === 0 || opts.signal?.aborted) return null;
+  const start = opts.scriptEntry === "smol" && opts.escalation === "smol" ? models.length - 1 : 0;
+  const prompt = buildDeepPrompt(command, opts.cwd, opts.context, opts.script, opts.subject, opts.scriptEntry ? "script" : "escalation");
+  for (let i = start; i < models.length; i++) {
+    const model = models[i];
     let outcome: PromptOutcome | null;
     try {
       outcome = await invoker.promptWithOutcome(model, prompt, { timeoutMs: opts.timeoutMs, signal: opts.signal });
-    } catch (e) {
-      logger?.log(`deep: ${model} threw: ${e instanceof Error ? e.message : String(e)}`);
+    } catch {
+      logger?.log(`deep: ${model} threw unexpectedly`);
       outcome = null;
     }
+    if (opts.signal?.aborted || (outcome?.kind === "error" && outcome.category === "abort")) return null;
     if (outcome && outcome.kind === "text" && outcome.text.trim()) {
       const text = outcome.text.trim();
       const verdict = parseJudgeVerdict(text);
       const decision = decide(verdict, opts.blockRisk);
-      if (decision.verdict === "allow" || model === models.at(-1)) {
+      if (decision.verdict === "allow" || i === models.length - 1) {
         return { text, model, verdict };
       }
       logger?.log(`deep: ${model} did not clear the subject (${decision.reason}); escalating`);

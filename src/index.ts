@@ -20,7 +20,7 @@ import { ConfigStore } from "./config";
 import { HostResolver, type HostLaunchSpec } from "./host";
 import { JudgeInvoker, makeDeepChildFactory } from "./judge";
 import { HostNativeJudge, type NativeJudge } from "./native-judge";
-import { ModeManager, DISPLAY_VALUES, BLOCK_RISK_VALUES, FALLBACK_VALUES, ESCALATION_VALUES } from "./mode-manager";
+import { ModeManager, DISPLAY_VALUES, BLOCK_RISK_VALUES, FALLBACK_VALUES, ESCALATION_VALUES, SCRIPT_REVIEW_VALUES } from "./mode-manager";
 import { BashGate, EvalGate, type ToolGate } from "./gate";
 import { SessionContextGatherer } from "./context";
 
@@ -88,6 +88,7 @@ export function createAutoApproveCompletionProvider(
     { value: "off", label: "off", description: t.format("cmdOffDescription") },
     { value: "on", label: "on", description: t.format("cmdOnDescription") },
     { value: "risk", label: "risk", description: t.format("cmdRiskDescription") },
+    { value: "script", label: "script", description: t.format("cmdScriptDescription") },
     { value: "status", label: "status", description: t.format("cmdStatusDescription") },
   ];
   const displayCompletions: readonly AutocompleteItem[] = [
@@ -108,6 +109,12 @@ export function createAutoApproveCompletionProvider(
     { value: "escalation judge", label: "judge", description: t.format("cmdEscalationJudgeDescription") },
     { value: "escalation tiny", label: "tiny", description: t.format("cmdEscalationTinyDescription") },
     { value: "escalation smol", label: "smol", description: t.format("cmdEscalationSmolDescription") },
+  ];
+
+  const scriptCompletions: readonly AutocompleteItem[] = [
+    { value: "script judge", label: "judge", description: t.format("cmdScriptJudgeDescription") },
+    { value: "script tiny", label: "tiny", description: t.format("cmdScriptTinyDescription") },
+    { value: "script smol", label: "smol", description: t.format("cmdScriptSmolDescription") },
   ];
 
   return (argumentPrefix: string): AutocompleteItem[] | null => {
@@ -132,6 +139,11 @@ export function createAutoApproveCompletionProvider(
       const matches = riskCompletions.filter((item) => item.label.startsWith(prefix));
       return matches.length > 0 ? matches : null;
     }
+    if (normalized.startsWith("script ")) {
+      const prefix = normalized.slice("script ".length).trimStart();
+      const matches = scriptCompletions.filter((item) => item.label.startsWith(prefix));
+      return matches.length > 0 ? matches : null;
+    }
     if (normalized.includes(" ")) return null;
     const matches = commandCompletions.filter((item) => item.value.startsWith(normalized));
     return matches.length > 0 ? matches : null;
@@ -139,11 +151,19 @@ export function createAutoApproveCompletionProvider(
 }
 
 /** The current settings as one localized line for the status command,
- *  naming the stage-1 lane the next assessment would use. */
+ *  naming the stage-1 lane and script entry mode. */
 async function statusText(modeManager: ModeManager, t: I18n, nativeJudge: NativeJudge, ctx: ExtensionCtx): Promise<string> {
   if (!modeManager.isEnabled()) return t.format("statusDisabled");
   const lane = (await nativeJudge.resolve(ctx)) ? t.format("statusJudgeNative") : t.format("statusJudgeChat");
-  return t.format("statusEnabled", modeManager.getDisplay(), modeManager.getBlockRisk(), modeManager.getFallback(), lane, modeManager.getEscalation());
+  return t.format(
+    "statusEnabled",
+    modeManager.getDisplay(),
+    modeManager.getBlockRisk(),
+    modeManager.getFallback(),
+    lane,
+    modeManager.getEscalation(),
+    modeManager.getScriptReview(),
+  );
 }
 
 /** Register the /auto-approve slash command. */
@@ -212,6 +232,16 @@ export function registerAutoApproveCommand(
         }
         modeManager.setEscalation(value);
         showCommandResult(ctx, t.format("escalationSwitched", value));
+      } else if (arg === "script") {
+        showCommandResult(ctx, t.format("scriptStatus", modeManager.getScriptReview()));
+      } else if (arg.startsWith("script ")) {
+        const value = arg.slice("script ".length).trim();
+        if (!(SCRIPT_REVIEW_VALUES as readonly string[]).includes(value)) {
+          showCommandResult(ctx, t.format("help"));
+          return;
+        }
+        modeManager.setScriptReview(value);
+        showCommandResult(ctx, t.format("scriptSwitched", value));
       } else {
         showCommandResult(ctx, t.format("help"));
       }

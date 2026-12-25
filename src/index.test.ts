@@ -133,6 +133,31 @@ describe("/auto-approve handler", () => {
     expect(new ConfigStore(quietLogger, configDir, configDir, configDir).config.escalation).toBe("smol");
   });
 
+  test("script command reports, validates, and persists script entry modes", async () => {
+    const configDir = tmpDir();
+    const modeManager = makeModeManager(configDir);
+    const { pi, command } = makeCommandPi();
+    registerAutoApproveCommand(pi, modeManager, t, chatOnly);
+    const initial = makeCommandCtx();
+    await command().handler("script", initial.ctx);
+    expect(initial.messages[0]).toContain("script entry mode: tiny");
+    for (const level of ["judge", "tiny", "smol"] as const) {
+      const { ctx, messages } = makeCommandCtx();
+      await command().handler(`script ${level}`, ctx);
+      expect(new ConfigStore(quietLogger, configDir, configDir, configDir).config.scriptReview).toBe(level);
+      await command().handler("script", ctx);
+      expect(messages.at(-1)).toContain(`script entry mode: ${level}`);
+    }
+    const { ctx, messages } = makeCommandCtx();
+    await command().handler("script unlimited", ctx);
+    expect(messages[0]).toContain("/auto-approve");
+    expect(messages[0]).toContain("script <judge|tiny|smol>");
+    expect(new ConfigStore(quietLogger, configDir, configDir, configDir).config.scriptReview).toBe("smol");
+    const status = makeCommandCtx();
+    await command().handler("status", status.ctx);
+    expect(status.messages[0]).toContain("script entry smol");
+  });
+
   test("no argument toggles enabled and persists the switch", async () => {
     const configDir = tmpDir();
     const modeManager = makeModeManager(configDir);
@@ -368,13 +393,13 @@ describe("/auto-approve handler", () => {
 describe("completion provider", () => {
   test("empty prefix lists root items alphabetically (en)", () => {
     const items = createAutoApproveCompletionProvider(createI18n("en"))("");
-    expect(items?.map((i) => i.value)).toEqual(["display", "escalation", "fallback", "off", "on", "risk", "status"]);
+    expect(items?.map((i) => i.value)).toEqual(["display", "escalation", "fallback", "off", "on", "risk", "script", "status"]);
     expect(items?.[0]?.description).toBe("set where approval markers appear (off|marker|toast|both)");
   });
 
   test("empty prefix lists root items alphabetically (zh)", () => {
     const items = createAutoApproveCompletionProvider(createI18n("zh"))("");
-    expect(items?.map((i) => i.value)).toEqual(["display", "escalation", "fallback", "off", "on", "risk", "status"]);
+    expect(items?.map((i) => i.value)).toEqual(["display", "escalation", "fallback", "off", "on", "risk", "script", "status"]);
     expect(items?.find((i) => i.value === "on")?.description).toBe("启用 auto-approve");
   });
 
@@ -389,6 +414,20 @@ describe("completion provider", () => {
       expect(provider("escalation ")?.map((item) => item.description)).toEqual([...descriptions]);
       expect(provider("escalation t")?.map((item) => item.value)).toEqual(["escalation tiny"]);
       expect(provider("escalation nope")).toBeNull();
+    });
+  }
+
+  for (const [language, rootDescription, descriptions] of [
+    ["en", "set script entry mode (judge|tiny|smol); escalation caps it", ["judge-first for detected scripts", "start detected scripts at tiny (default)", "start detected scripts directly at smol"]],
+    ["zh", "设置脚本入口模式 (judge|tiny|smol);受 escalation 上限约束", ["检测到的脚本使用裁判优先流程", "检测到的脚本从 tiny 开始(默认)", "检测到的脚本直接从 smol 开始"]],
+  ] as const) {
+    test(`script completions expose every entry mode (${language})`, () => {
+      const provider = createAutoApproveCompletionProvider(createI18n(language));
+      expect(provider("")?.find((item) => item.value === "script")?.description).toBe(rootDescription);
+      expect(provider("script ")?.map((item) => item.value)).toEqual(["script judge", "script tiny", "script smol"]);
+      expect(provider("script ")?.map((item) => item.description)).toEqual([...descriptions]);
+      expect(provider("script t")?.map((item) => item.value)).toEqual(["script tiny"]);
+      expect(provider("script nope")).toBeNull();
     });
   }
 

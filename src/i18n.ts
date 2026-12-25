@@ -41,6 +41,9 @@ interface Dictionary {
   deniedJudgeUnavailable: string;
   deniedNoVerdict: string;
   deniedJudgeSilent: string;
+  deniedScriptRisk: string;
+  deniedScriptUnavailable: string;
+  deniedScriptOverflow: string;
   deniedUserDenied: string;
   deniedDeepConfirmed: string;
   headlessNote: string;
@@ -70,6 +73,12 @@ interface Dictionary {
   cmdEscalationSmolDescription: string;
   escalationStatus: string;
   escalationSwitched: string;
+  cmdScriptDescription: string;
+  cmdScriptJudgeDescription: string;
+  cmdScriptTinyDescription: string;
+  cmdScriptSmolDescription: string;
+  scriptStatus: string;
+  scriptSwitched: string;
   displayStatus: string;
   riskStatus: string;
   confirmTitle: string;
@@ -83,7 +92,7 @@ const EN: Dictionary = {
   help: [
     "auto-approve — judge-model auto-approval for bash and eval",
     "",
-    "usage: /auto-approve [on|off|status|display <off|marker|toast|both>|risk <medium|high>|fallback <ask|block>|escalation <judge|tiny|smol>]",
+    "usage: /auto-approve [on|off|status|display <off|marker|toast|both>|risk <medium|high>|fallback <ask|block>|escalation <judge|tiny|smol>|script <judge|tiny|smol>]",
     "",
     "  (no argument)         toggle enabled and show current settings",
     "  on | off              enable / disable (persisted)",
@@ -95,9 +104,11 @@ const EN: Dictionary = {
     "  fallback <ask|block>  policy when the risk threshold is crossed (persisted)",
     "  escalation            show the highest permitted review tier",
     "  escalation <judge|tiny|smol>  set the review ceiling (persisted)",
+    "  script                show script entry mode",
+    "  script <judge|tiny|smol>  set script entry mode (persisted)",
   ].join("\n"),
-  cmdDescription: "Auto-approve operations; configure display, risk, fallback, escalation <judge|tiny|smol>",
-  statusEnabled: "auto-approve: ON (display {0}, blocks risk {1} and above, fallback {2}, judge {3}, escalation {4})",
+  cmdDescription: "Auto-approve operations; configure display, risk, fallback, escalation <judge|tiny|smol>, script <judge|tiny|smol>",
+  statusEnabled: "auto-approve: ON (display {0}, blocks risk {1} and above, fallback {2}, judge {3}, escalation {4}, script entry {5})",
   statusJudgeNative: "native System One",
   statusJudgeChat: "@judge chat",
   statusDisabled: "auto-approve: OFF (bash/eval pass through natively)",
@@ -128,6 +139,9 @@ const EN: Dictionary = {
   deniedJudgeUnavailable: "The judge model could not be consulted ({0}), so this command was blocked by the fail-closed default. Nothing was executed; the command was not assessed as dangerous. Retry once the judge is available, or use a clearly safe command.",
   deniedNoVerdict: "The judge model responded but did not produce a usable risk verdict, so this command was blocked by the fail-closed default. Nothing was executed. Retry the assessment, or use a clearly safe command.",
   deniedJudgeSilent: "The judge model produced no output at all ({0}), so this command was blocked by the fail-closed default. Nothing was executed. This usually means the judge model or its provider cannot complete a chat response — for example, a native System One / typesafe judge model reached through the chat lane because this host does not expose OMP's native judgment modules. Update OMP so the native judge is used directly, or point the `judge` role in your OMP config (models.yml / config.yml) at a chat-lane entry (e.g. an openai-completions provider), then retry.",
+  deniedScriptRisk: "Script review ({0}) flagged this command{1}. Nothing was executed. Do not retry the same command; use a safer alternative.",
+  deniedScriptUnavailable: "Script review did not produce a usable risk verdict, so this command was blocked by the fail-closed default. Nothing was executed.",
+  deniedScriptOverflow: "This command was blocked before script review: {0} Nothing was executed.",
   deniedUserDenied: "You declined this command in the review dialog. Nothing was executed. Do not re-run the same command without a new reason justifying it.",
   deniedDeepConfirmed: " Further review ({0}) also flagged it{1}.",
   headlessNote: " This session is headless (no user interface), so no confirmation dialog was shown.",
@@ -155,6 +169,12 @@ const EN: Dictionary = {
   cmdEscalationSmolDescription: "escalate up to smol",
   escalationStatus: "escalation ceiling: {0}",
   escalationSwitched: "escalation ceiling set to {0}.",
+  cmdScriptDescription: "set script entry mode (judge|tiny|smol); escalation caps it",
+  cmdScriptJudgeDescription: "judge-first for detected scripts",
+  cmdScriptTinyDescription: "start detected scripts at tiny (default)",
+  cmdScriptSmolDescription: "start detected scripts directly at smol",
+  scriptStatus: "script entry mode: {0}",
+  scriptSwitched: "script entry mode set to {0}.",
   displayStatus: "display mode: {0}",
   riskStatus: "block risk: {0}",
   confirmTitle: "⚠️ Dangerous command review",
@@ -168,7 +188,7 @@ const ZH: Dictionary = {
   help: [
     "auto-approve — 使用裁判模型自动审批 bash 命令与 eval 代码",
     "",
-    "用法: /auto-approve [on|off|status|display <off|marker|toast|both>|risk <medium|high>|fallback <ask|block>|escalation <judge|tiny|smol>]",
+    "用法: /auto-approve [on|off|status|display <off|marker|toast|both>|risk <medium|high>|fallback <ask|block>|escalation <judge|tiny|smol>|script <judge|tiny|smol>]",
     "",
     "  (不带参数)           切换启用状态并显示当前配置",
     "  on | off             启用 / 停用(会持久化)",
@@ -180,9 +200,11 @@ const ZH: Dictionary = {
     "  fallback <ask|block> 风险阈值被越过时的策略(会持久化)",
     "  escalation           显示允许的最高复核层级",
     "  escalation <judge|tiny|smol>  设置复核上限(会持久化)",
+    "  script                显示脚本入口模式",
+    "  script <judge|tiny|smol>  设置脚本入口模式(会持久化)",
   ].join("\n"),
-  cmdDescription: "自动审批操作；配置 display、risk、fallback、escalation <judge|tiny|smol>",
-  statusEnabled: "auto-approve: 已启用(展示 {0},拦截风险 {1} 及以上,fallback {2},裁判 {3},复核上限 {4})",
+  cmdDescription: "自动审批操作；配置 display、risk、fallback、escalation <judge|tiny|smol>、script <judge|tiny|smol>",
+  statusEnabled: "auto-approve: 已启用(展示 {0},拦截风险 {1} 及以上,fallback {2},裁判 {3},复核上限 {4},脚本入口 {5})",
   statusJudgeNative: "原生 System One",
   statusJudgeChat: "@judge 聊天",
   statusDisabled: "auto-approve: 已停用(bash/eval 原生通过)",
@@ -213,6 +235,9 @@ const ZH: Dictionary = {
   deniedJudgeUnavailable: "无法咨询裁判模型({0}),因此按 fail-closed 默认策略拦截了该命令。未执行任何内容;该命令未被评估为危险。请在裁判可用后重试,或改用明显安全的命令。",
   deniedNoVerdict: "裁判模型有响应,但未给出可用的风险判定,因此按 fail-closed 默认策略拦截了该命令。未执行任何内容。请重试评估,或改用明显安全的命令。",
   deniedJudgeSilent: "裁判模型完全没有产生任何输出({0}),因此按 fail-closed 默认策略拦截了该命令。未执行任何内容。这通常意味着裁判模型或其提供商无法完成一次聊天响应——例如原生 System One / typesafe 裁判模型经由聊天通道调用,因为当前宿主未提供 OMP 的原生判定模块。请更新 OMP 以直接使用原生裁判,或将 OMP 配置(models.yml / config.yml)中的 `judge` 角色指向聊天通道条目(如 openai-completions 提供商),然后重试。",
+  deniedScriptRisk: "脚本复核({0})判定该命令有风险{1}。未执行任何内容。不要重试相同命令;请改用更安全的替代方案。",
+  deniedScriptUnavailable: "脚本复核未产生可用的风险判定,因此按 fail-closed 默认策略拦截了该命令。未执行任何内容。",
+  deniedScriptOverflow: "此命令在脚本复核前被拦截: {0} 未执行任何内容。",
   deniedUserDenied: "您在确认对话框中拒绝了该命令。未执行任何内容。除非有新的依据,不要重新运行相同命令。",
   deniedDeepConfirmed: "进一步复核({0})同样判定其有风险{1}。",
   headlessNote: "此会话为无界面(headless)会话,未弹出确认对话框。",
@@ -240,6 +265,12 @@ const ZH: Dictionary = {
   cmdEscalationSmolDescription: "最多升级至 smol",
   escalationStatus: "复核上限: {0}",
   escalationSwitched: "复核上限已设为 {0}。",
+  cmdScriptDescription: "设置脚本入口模式 (judge|tiny|smol);受 escalation 上限约束",
+  cmdScriptJudgeDescription: "检测到的脚本使用裁判优先流程",
+  cmdScriptTinyDescription: "检测到的脚本从 tiny 开始(默认)",
+  cmdScriptSmolDescription: "检测到的脚本直接从 smol 开始",
+  scriptStatus: "脚本入口模式: {0}",
+  scriptSwitched: "脚本入口模式已设为 {0}。",
   displayStatus: "展示方式: {0}",
   riskStatus: "拦截风险等级: {0}",
   confirmTitle: "⚠️ 危险命令确认",

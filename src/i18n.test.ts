@@ -42,6 +42,15 @@ describe("locale parity", () => {
     expect(en.format("notifyApproved", "deep review", "")).toBe("✅ Auto-approved — deep review");
   });
 
+  test("script review denial strings retain their placeholders in both locales", () => {
+    for (const lang of ["en", "zh"] as const) {
+      const i18n = createI18n(lang);
+      expect(i18n.format("deniedScriptRisk", "@tiny", "")).toContain("@tiny");
+      expect(i18n.format("deniedScriptOverflow", "too large")).toContain("too large");
+      expect(i18n.format("deniedScriptUnavailable")).toContain(lang === "en" ? "Script review" : "脚本复核");
+    }
+  });
+
   test("unknown keys return the key itself (never crash)", () => {
     const i18n = createI18n("en");
     expect(i18n.format("definitely_not_a_key")).toBe("definitely_not_a_key");
