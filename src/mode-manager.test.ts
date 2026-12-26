@@ -32,12 +32,29 @@ describe("ModeManager", () => {
     expect(manager.getScriptReview()).toBe("tiny");
   });
 
-  test("setEnabled applies and persists only the enabled key", () => {
+  test("setEnabled applies and persists only the active key", () => {
     manager.setEnabled(false);
     expect(manager.isEnabled()).toBe(false);
     const onDisk = JSON.parse(fs.readFileSync(store.configPath, "utf-8"));
-    expect(onDisk.enabled).toBe(false);
+    expect(onDisk.active).toBe(false);
     expect(onDisk.display).toBeUndefined(); // untouched key not written
+  });
+
+  test("setEnabled retires a legacy enabled key and round-trips both directions", () => {
+    fs.mkdirSync(path.join(tmp, "agent"), { recursive: true });
+    fs.writeFileSync(store.configPath, JSON.stringify({ enabled: false, display: "marker" }));
+    manager.setEnabled(true);
+    expect(manager.isEnabled()).toBe(true);
+    expect(JSON.parse(fs.readFileSync(store.configPath, "utf-8"))).toEqual({
+      display: "marker",
+      active: true,
+    });
+    manager.setEnabled(false);
+    expect(manager.isEnabled()).toBe(false);
+    expect(JSON.parse(fs.readFileSync(store.configPath, "utf-8"))).toEqual({
+      display: "marker",
+      active: false,
+    });
   });
 
   test("setDisplay applies and persists", async () => {
@@ -119,7 +136,7 @@ describe("ModeManager", () => {
     manager.setEnabled(false);
     await manager.setDisplay("off");
     const onDisk = JSON.parse(fs.readFileSync(store.configPath, "utf-8"));
-    expect(onDisk).toEqual({ enabled: false, display: "off" });
+    expect(onDisk).toEqual({ active: false, display: "off" });
   });
 
   test("persisted values survive a reload", () => {

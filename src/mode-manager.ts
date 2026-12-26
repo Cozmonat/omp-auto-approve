@@ -20,11 +20,11 @@ export class ModeManager {
   constructor(private readonly configStore: ConfigStore) {}
 
   isEnabled(): boolean {
-    return this.configStore.config.enabled;
+    return this.configStore.config.active;
   }
 
   setEnabled(value: boolean): void {
-    this.configStore.update({ enabled: value });
+    this.configStore.update({ active: value });
     this.configStore.persist();
   }
 

@@ -223,7 +223,7 @@ function stubDeepAbort(rig: Rig, seen: string[]): void {
 describe("BashGate", () => {
   test("disabled gate delegates without consulting the judge", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: lowVerdict }], {});
-    const rig = makeRig(factory, children, { enabled: false });
+    const rig = makeRig(factory, children, { active: false });
     const { ctx, calls, notifications } = makeCtx();
     const result = await rig.gate.execute({ command: "rm -rf /" }, undefined, undefined, ctx);
     expect(result.content[0].text).toBe("delegated");
@@ -3104,7 +3104,7 @@ describe("native judge tier", () => {
 describe("EvalGate", () => {
   test("disabled gate delegates without consulting the judge", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: lowVerdict }], {});
-    const rig = makeRig(factory, children, { enabled: false }, undefined, EvalGate);
+    const rig = makeRig(factory, children, { active: false }, undefined, EvalGate);
     const { ctx, calls } = makeCtx();
     const result = await rig.gate.execute({ language: "py", code: "print(1)" }, undefined, undefined, ctx);
     expect(result.content[0].text).toBe("delegated");

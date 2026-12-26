@@ -32,7 +32,7 @@ export const SCRIPT_REVIEW_VALUES: readonly ScriptReviewMode[] = ["off", "judge"
 
 export interface AutoApproveConfig {
   /** Master switch. false = pass-through to the native bash tool. */
-  enabled: boolean;
+  active: boolean;
   /** Where approval markers appear: off | marker | toast | both. */
   display: DisplayMode;
   /** Judge risk level at or above which an operation is blocked. */
@@ -77,7 +77,7 @@ function normalizeScriptReview(value: unknown): ScriptReviewMode | undefined {
 }
 
 export const DEFAULT_CONFIG: AutoApproveConfig = {
-  enabled: true,
+  active: true,
   display: "toast",
   blockRisk: "high",
   fallback: "block",
@@ -96,7 +96,9 @@ export function mergeConfig(user: unknown): AutoApproveConfig {
   if (!user || typeof user !== "object") return { ...DEFAULT_CONFIG };
   const u = user as Record<string, unknown>;
   return {
-    enabled: typeof u.enabled === "boolean" ? u.enabled : DEFAULT_CONFIG.enabled,
+    active: typeof u.active === "boolean"
+      ? u.active
+      : typeof u.enabled === "boolean" ? u.enabled : DEFAULT_CONFIG.active,
     display: isDisplayMode(u.display) ? u.display : DEFAULT_CONFIG.display,
     blockRisk: u.blockRisk === "medium" ? "medium" : DEFAULT_CONFIG.blockRisk,
     fallback: u.fallback === "ask" || u.fallback === "block" ? u.fallback : DEFAULT_CONFIG.fallback,
@@ -139,7 +141,7 @@ async function writeHostDisplay(display: DisplayMode, lockfile: string): Promise
 
 /** Setting keys this plugin honors from OMP's plugin-settings stores.
  *  Must stay in sync with the `omp.settings` schema in package.json. */
-export const HOST_SETTING_KEYS: readonly string[] = ["enabled", "display", "blockRisk", "fallback", "escalation", "scriptReview"];
+export const HOST_SETTING_KEYS: readonly string[] = ["active", "display", "blockRisk", "fallback", "escalation", "scriptReview"];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -170,18 +172,59 @@ export function getPluginsDir(home?: string): string {
   return path.join(base, ".omp", "plugins");
 }
 
+/** Identity of the stored setting that wins the review switch: its layer
+ *  and whether it was written as canonical `active` or legacy `enabled`. */
+type ActiveSource = "user.active" | "user.enabled" | "project.active" | "project.enabled";
+
+/** Canonical host settings plus the identity of the winning `active`
+ *  source, so a spelling switch at an unchanged value still counts as a
+ *  change on refresh. */
+interface HostSnapshot {
+  settings: Record<string, unknown>;
+  activeSource: ActiveSource | undefined;
+}
+
 /** Read OMP's plugin settings for this package.
  *  Project overrides (<cwd>/.omp/plugin-overrides.json, then .pi) win over
- *  the user lockfile (<plugins dir>/omp-plugins.lock.json).  Never throws;
+ *  the user lockfile (<plugins dir>/omp-plugins.lock.json).  The winning
+ *  layer is resolved first: a valid `active` there beats a legacy `enabled`
+ *  in the same layer, and non-boolean values contribute nothing, so they
+ *  cannot override a valid value from a lower layer.  Never throws;
  *  returns {} when the stores are absent or unreadable. */
-export function readHostPluginSettings(cwd: string = process.cwd(), home?: string): Record<string, unknown> {
+function readHostSnapshot(cwd: string = process.cwd(), home?: string): HostSnapshot {
   let user: Record<string, unknown> = {};
   const lock = readJsonFile(path.join(getPluginsDir(home), "omp-plugins.lock.json"));
   if (isPlainObject(lock) && isPlainObject(lock.settings) && isPlainObject(lock.settings[OMP_PLUGIN_NAME])) {
     user = lock.settings[OMP_PLUGIN_NAME];
   }
   const project = readProjectPluginSettings(cwd);
-  return project ? { ...user, ...project } : user;
+  let activeValue: boolean | undefined;
+  let activeSource: ActiveSource | undefined;
+  const layers: readonly (readonly [Record<string, unknown>, "user" | "project"])[] = project
+    ? [[project, "project"], [user, "user"]]
+    : [[user, "user"]];
+  for (const [record, layer] of layers) {
+    if (typeof record.active === "boolean") {
+      activeValue = record.active;
+      activeSource = `${layer}.active` as ActiveSource;
+      break;
+    }
+    if (typeof record.enabled === "boolean") {
+      activeValue = record.enabled;
+      activeSource = `${layer}.enabled` as ActiveSource;
+      break;
+    }
+  }
+  const settings: Record<string, unknown> = project ? { ...user, ...project } : { ...user };
+  delete settings.enabled;
+  if (activeValue !== undefined) settings.active = activeValue;
+  else delete settings.active;
+  return { settings, activeSource };
+}
+
+/** Read OMP's plugin settings for this package (canonical form only). */
+export function readHostPluginSettings(cwd: string = process.cwd(), home?: string): Record<string, unknown> {
+  return readHostSnapshot(cwd, home).settings;
 }
 
 function readProjectPluginSettings(cwd: string = process.cwd()): Record<string, unknown> | undefined {
@@ -203,9 +246,9 @@ function applyHostSettings(
   logger?: LoggerLike,
 ): AutoApproveConfig {
   const applied: string[] = [];
-  if (typeof host.enabled === "boolean") {
-    config.enabled = host.enabled;
-    applied.push("enabled");
+  if (typeof host.active === "boolean") {
+    config.active = host.active;
+    applied.push("active");
   }
   if (isDisplayMode(host.display)) {
     config.display = host.display;
@@ -258,7 +301,7 @@ export function getConfigDir(): string {
 
 /** Keys that may be changed at runtime (written back to disk on persist). */
 const PERSISTABLE_KEYS: readonly (keyof AutoApproveConfig)[] = [
-  "enabled", "display", "blockRisk", "fallback", "escalation", "scriptReview",
+  "active", "display", "blockRisk", "fallback", "escalation", "scriptReview",
 ];
 
 /**
@@ -269,7 +312,7 @@ const PERSISTABLE_KEYS: readonly (keyof AutoApproveConfig)[] = [
  */
 export class ConfigStore {
   private readonly currentConfig: AutoApproveConfig;
-  private hostSettings: Record<string, unknown>;
+  private hostSnapshot: HostSnapshot;
   readonly configPath: string;
   /** Runtime-changed persistable keys: string-keyed membership table. */
   private dirty: Record<string, true> = {};
@@ -283,21 +326,28 @@ export class ConfigStore {
   ) {
     const dir = configDir ?? getConfigDir();
     this.configPath = path.join(dir, "auto-approve.json");
-    this.hostSettings = readHostPluginSettings(this.cwd, this.home);
-    this.currentConfig = applyHostSettings(this.load(), this.hostSettings, this.logger);
+    this.hostSnapshot = readHostSnapshot(this.cwd, this.home);
+    this.currentConfig = applyHostSettings(this.load(), this.hostSnapshot.settings, this.logger);
   }
 
   /** Apply only changed host keys: unchanged host values must not undo a
-   *  more recent slash-command choice or an unrelated runtime setting. */
+   *  more recent slash-command choice or an unrelated runtime setting.
+   *  For `active`, a change in the winning source counts even when the
+   *  boolean value is unchanged, so a legacy-to-canonical switch (or an
+   *  active removal revealing a legacy value) re-applies on refresh. */
   get config(): AutoApproveConfig {
-    const host = readHostPluginSettings(this.cwd, this.home);
+    const snapshot = readHostSnapshot(this.cwd, this.home);
     let merged: AutoApproveConfig | undefined;
     for (const key of HOST_SETTING_KEYS) {
-      if (host[key] === this.hostSettings[key]) continue;
-      merged ??= applyHostSettings(this.load(), host, this.logger);
+      const changed = key === "active"
+        ? snapshot.settings[key] !== this.hostSnapshot.settings[key]
+          || snapshot.activeSource !== this.hostSnapshot.activeSource
+        : snapshot.settings[key] !== this.hostSnapshot.settings[key];
+      if (!changed) continue;
+      merged ??= applyHostSettings(this.load(), snapshot.settings, this.logger);
       Object.assign(this.currentConfig, { [key]: merged[key as keyof AutoApproveConfig] });
     }
-    this.hostSettings = host;
+    this.hostSnapshot = snapshot;
     return this.currentConfig;
   }
 
@@ -340,7 +390,7 @@ export class ConfigStore {
       delete this.dirty.display;
       return "project";
     }
-    if (isDisplayMode(this.hostSettings.display)) {
+    if (isDisplayMode(this.hostSnapshot.settings.display)) {
       try {
         await this.persistHostDisplay(display, path.join(getPluginsDir(this.home), "omp-plugins.lock.json"));
         if (this.config.display !== display) return "unsaved";
@@ -366,6 +416,9 @@ export class ConfigStore {
         if (parsed && typeof parsed === "object") raw = parsed as Record<string, unknown>;
       }
       for (const key of Object.keys(this.dirty)) raw[key] = this.currentConfig[key as keyof AutoApproveConfig];
+      // Retire the legacy key only when an intentional active write
+      // persists; selective writes of other keys preserve it.
+      if (this.dirty.active) delete raw.enabled;
       const dir = path.dirname(this.configPath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(this.configPath, JSON.stringify(raw, null, 2), "utf-8");

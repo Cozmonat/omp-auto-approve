@@ -58,7 +58,7 @@ import type {
 } from "./types";
 
 export interface ToolGateDeps {
-  /** Runtime config store (enabled / display / blockRisk / fallback / models / timeouts). */
+  /** Runtime config store (active / display / blockRisk / fallback / models / timeouts). */
   config: ConfigStore;
   /** Session-context gatherer: compact conversation excerpts given to both
    *  models as untrusted background for WHY the subject runs. */
@@ -292,7 +292,7 @@ export class ToolGate {
       return this.delegate(params, signal, onUpdate, ctx);
     }
 
-    if (!cfg.enabled) {
+    if (!cfg.active) {
       log("auto-approve disabled, passing through");
       return this.delegate(params, signal, onUpdate, ctx);
     }

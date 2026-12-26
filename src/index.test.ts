@@ -164,7 +164,7 @@ describe("/auto-approve handler", () => {
     expect(status.messages[0]).toContain("script entry small");
   });
 
-  test("no argument toggles enabled and persists the switch", async () => {
+  test("no argument toggles active and persists the switch", async () => {
     const configDir = tmpDir();
     const modeManager = makeModeManager(configDir);
     const { pi, command } = makeCommandPi();
@@ -175,18 +175,47 @@ describe("/auto-approve handler", () => {
     const { ctx, messages } = makeCommandCtx();
     await runCommand(modeManager, cmd.handler, "", ctx);
     expect(messages).toEqual(["auto-approve disabled."]);
-    expect(fs.readFileSync(path.join(configDir, "auto-approve.json"), "utf-8")).toContain('"enabled": false');
+    expect(fs.readFileSync(path.join(configDir, "auto-approve.json"), "utf-8")).toContain('"active": false');
 
     // A fresh store in the same directory sees the persisted state.
     const reloaded = new ConfigStore(quietLogger, configDir, configDir, configDir);
-    expect(reloaded.config.enabled).toBe(false);
+    expect(reloaded.config.active).toBe(false);
 
     // Second no-arg call toggles back on.
     const second = makeCommandCtx();
     await runCommand(modeManager, cmd.handler, "", second.ctx);
     expect(second.messages).toEqual(["auto-approve enabled."]);
     const reloaded2 = new ConfigStore(quietLogger, configDir, configDir, configDir);
-    expect(reloaded2.config.enabled).toBe(true);
+    expect(reloaded2.config.active).toBe(true);
+  });
+
+  test("no argument toggles a legacy enabled file to active and retires the old key", async () => {
+    const configDir = tmpDir();
+    fs.writeFileSync(
+      path.join(configDir, "auto-approve.json"),
+      JSON.stringify({ enabled: false, display: "marker" }),
+    );
+    const modeManager = makeModeManager(configDir);
+    const { pi, command } = makeCommandPi();
+    registerAutoApproveCommand(pi, modeManager, t, chatOnly);
+    const cmd = command();
+    expect(modeManager.isEnabled()).toBe(false);
+
+    let { ctx, messages } = makeCommandCtx();
+    await runCommand(modeManager, cmd.handler, "", ctx);
+    expect(messages).toEqual(["auto-approve enabled."]);
+    expect(JSON.parse(fs.readFileSync(path.join(configDir, "auto-approve.json"), "utf-8"))).toEqual({
+      display: "marker",
+      active: true,
+    });
+
+    ({ ctx, messages } = makeCommandCtx());
+    await runCommand(modeManager, cmd.handler, "", ctx);
+    expect(messages).toEqual(["auto-approve disabled."]);
+    expect(JSON.parse(fs.readFileSync(path.join(configDir, "auto-approve.json"), "utf-8"))).toEqual({
+      display: "marker",
+      active: false,
+    });
   });
 
   test("on / off set explicitly", async () => {
@@ -237,7 +266,7 @@ describe("/auto-approve handler", () => {
     const pluginsDir = path.join(configDir, ".omp", "plugins");
     const lockfile = path.join(pluginsDir, "omp-plugins.lock.json");
     fs.mkdirSync(pluginsDir, { recursive: true });
-    fs.writeFileSync(lockfile, JSON.stringify({ settings: { "auto-approve": { display: "both", enabled: false } } }));
+    fs.writeFileSync(lockfile, JSON.stringify({ settings: { "auto-approve": { display: "both", active: false } } }));
     const store = new ConfigStore(quietLogger, configDir, configDir, configDir, async (display) => {
       const config = JSON.parse(fs.readFileSync(lockfile, "utf-8"));
       config.settings["auto-approve"].display = display;
@@ -252,7 +281,7 @@ describe("/auto-approve handler", () => {
     expect(messages).toEqual(["display set to marker."]);
     const reloaded = new ConfigStore(quietLogger, configDir, configDir, configDir);
     expect(reloaded.config.display).toBe("marker");
-    expect(reloaded.config.enabled).toBe(false);
+    expect(reloaded.config.active).toBe(false);
     expect(fs.existsSync(store.configPath)).toBe(false);
   });
 

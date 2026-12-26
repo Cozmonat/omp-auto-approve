@@ -51,9 +51,9 @@
           "both"
         ]
       },
-      "enabled": {
+      "active": {
         "default": true,
-        "description": "Master switch. false disables all Auto Approve interception (pass-through to the native bash tool).",
+        "description": "Review bash and eval calls. Turn off to pass them through without unloading the plugin.",
         "type": "boolean"
       },
       "escalation": {
@@ -90,5 +90,5 @@
     "test": "bun test src",
     "typecheck": "tsc --noEmit"
   },
-  "version": "1.14.0"
+  "version": "1.15.0"
 }

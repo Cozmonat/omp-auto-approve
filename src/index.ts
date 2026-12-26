@@ -256,9 +256,9 @@ export function registerAutoApproveCommand(
  * Thin by design: each concern lives in its own module; this class only
  * constructs the collaborators and registers the shadowed bash and eval
  * tools, the slash command, system guidance, and the shutdown hook. It ALWAYS
- * registers — the enabled flag gates behavior per call, so
+ * registers — the active flag gates behavior per call, so
  * `/auto-approve` can toggle it at runtime in a host that loaded the
- * plugin with enabled=false.
+ * plugin with active=false.
  */
 export class AutoApprove {
   readonly configStore: ConfigStore;

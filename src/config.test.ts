@@ -118,17 +118,50 @@ describe("file parsing", () => {
     }
   });
 
-  test("enabled=false, unlimited timeout, and context budget load from the file", () => {
+  test("active=false, unlimited timeout, and context budget load from the file", () => {
     const env = isolatedHome();
     try {
       fs.writeFileSync(
         path.join(env.agent, "auto-approve.json"),
-        JSON.stringify({ enabled: false, timeoutMs: 0, contextMaxChars: 1200 }),
+        JSON.stringify({ active: false, timeoutMs: 0, contextMaxChars: 1200 }),
       );
       const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
-      expect(store.config.enabled).toBe(false);
+      expect(store.config.active).toBe(false);
       expect(store.config.timeoutMs).toBe(0);
       expect(store.config.contextMaxChars).toBe(1200);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("legacy JSON enabled resolves to active only when active is absent or non-boolean", () => {
+    const env = isolatedHome();
+    try {
+      for (const [input, expected] of [
+        [{ enabled: false }, false],
+        [{ enabled: true }, true],
+        [{ active: false, enabled: true }, false],
+        [{ active: true, enabled: false }, true],
+        [{ active: "yes", enabled: false }, false],
+        [{ active: 0, enabled: true }, true],
+        [{ enabled: "false" }, true],
+        [{ active: "yes", enabled: "no" }, true],
+      ] as const) {
+        fs.writeFileSync(path.join(env.agent, "auto-approve.json"), JSON.stringify(input));
+        expect(new ConfigStore(undefined, env.agent, env.home, env.cwd).config.active).toBe(expected);
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("reading a legacy JSON enabled value does not rewrite the file", () => {
+    const env = isolatedHome();
+    try {
+      const original = JSON.stringify({ enabled: false, display: "marker" });
+      fs.writeFileSync(path.join(env.agent, "auto-approve.json"), original);
+      expect(new ConfigStore(undefined, env.agent, env.home, env.cwd).config.active).toBe(false);
+      expect(fs.readFileSync(path.join(env.agent, "auto-approve.json"), "utf-8")).toBe(original);
     } finally {
       env.cleanup();
     }
@@ -295,12 +328,12 @@ describe("host plugin settings", () => {
         path.join(env.agent, "auto-approve.json"),
         JSON.stringify({ display: "marker" }),
       );
-      // User lockfile says display=both, enabled=false.
+      // User lockfile says display=both, active=false.
       const pluginsDir = path.join(env.home, ".omp", "plugins");
       fs.mkdirSync(pluginsDir, { recursive: true });
       fs.writeFileSync(
         path.join(pluginsDir, "omp-plugins.lock.json"),
-        JSON.stringify({ settings: { "auto-approve": { display: "both", enabled: false } } }),
+        JSON.stringify({ settings: { "auto-approve": { display: "both", active: false } } }),
       );
       // Project override wins: display=off.
       const proj = path.join(env.cwd, ".omp");
@@ -313,12 +346,12 @@ describe("host plugin settings", () => {
       const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
       expect(store.config.display).toBe("off");
       // Lockfile value still applies where the project override is silent.
-      expect(store.config.enabled).toBe(false);
+      expect(store.config.active).toBe(false);
 
       // readHostPluginSettings returns the merged store view (override on top).
       const host = readHostPluginSettings(env.cwd, env.home);
       expect(host.display).toBe("off");
-      expect(host.enabled).toBe(false);
+      expect(host.active).toBe(false);
     } finally {
       env.cleanup();
     }
@@ -329,20 +362,214 @@ describe("host plugin settings", () => {
     try {
       fs.writeFileSync(
         path.join(env.agent, "auto-approve.json"),
-        JSON.stringify({ display: "marker", blockRisk: "medium", enabled: true }),
+        JSON.stringify({ display: "marker", blockRisk: "medium", active: true }),
       );
       const pluginsDir = path.join(env.home, ".omp", "plugins");
       fs.mkdirSync(pluginsDir, { recursive: true });
       fs.writeFileSync(
         path.join(pluginsDir, "omp-plugins.lock.json"),
         JSON.stringify({
-          settings: { "auto-approve": { display: "toast", blockRisk: "medium", enabled: false } },
+          settings: { "auto-approve": { display: "toast", blockRisk: "medium", active: false } },
         }),
       );
       const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
       expect(store.config.display).toBe("toast");
-      expect(store.config.enabled).toBe(false);
+      expect(store.config.active).toBe(false);
       expect(store.config.blockRisk).toBe("medium");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("legacy host enabled resolves per layer, with valid active winning in that layer", () => {
+    const env = isolatedHome();
+    try {
+      fs.writeFileSync(path.join(env.agent, "auto-approve.json"), JSON.stringify({ active: false }));
+      const pluginsDir = path.join(env.home, ".omp", "plugins");
+      fs.mkdirSync(pluginsDir, { recursive: true });
+      const hostFile = path.join(pluginsDir, "omp-plugins.lock.json");
+      const projectDir = path.join(env.cwd, ".omp");
+      fs.mkdirSync(projectDir, { recursive: true });
+      const overrideFile = path.join(projectDir, "plugin-overrides.json");
+      const writeUser = (settings: unknown) =>
+        fs.writeFileSync(hostFile, JSON.stringify({ settings: { "auto-approve": settings } }));
+      const writeProject = (settings: unknown) =>
+        fs.writeFileSync(overrideFile, JSON.stringify({ settings: { "auto-approve": settings } }));
+      const loadActive = () => new ConfigStore(undefined, env.agent, env.home, env.cwd).config.active;
+
+      writeUser({ enabled: true });
+      expect(loadActive()).toBe(true); // legacy host beats the JSON file
+      writeUser({ active: true, enabled: false });
+      expect(loadActive()).toBe(true); // valid active wins in the same layer
+      writeUser({ active: false, enabled: true });
+      expect(loadActive()).toBe(false);
+      writeUser({ active: "yes", enabled: false });
+      expect(loadActive()).toBe(false); // invalid active falls back to legacy
+
+      writeUser({ active: true });
+      writeProject({ enabled: false });
+      expect(loadActive()).toBe(false); // project legacy beats user active
+      writeProject({ active: true, enabled: false });
+      expect(loadActive()).toBe(true); // project active beats its legacy and user
+      writeUser({ active: false });
+      writeProject({ active: "yes" });
+      expect(loadActive()).toBe(false); // invalid project active cannot override user
+      writeProject({ active: "yes", enabled: true });
+      expect(loadActive()).toBe(true); // project legacy applies within its layer
+      writeUser({ active: "yes", enabled: "no" });
+      writeProject({ active: 0, enabled: null });
+      expect(loadActive()).toBe(false); // invalid host values fall through to the JSON file
+
+      fs.unlinkSync(overrideFile);
+      writeUser({ enabled: true });
+      expect(readHostPluginSettings(env.cwd, env.home)).toEqual({ active: true });
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("a top-level lockfile enabled flag is not a plugin preference", () => {
+    const env = isolatedHome();
+    try {
+      const pluginsDir = path.join(env.home, ".omp", "plugins");
+      fs.mkdirSync(pluginsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(pluginsDir, "omp-plugins.lock.json"),
+        JSON.stringify({ enabled: false, settings: { "auto-approve": {} } }),
+      );
+      expect(new ConfigStore(undefined, env.agent, env.home, env.cwd).config.active).toBe(true);
+      expect(readHostPluginSettings(env.cwd, env.home)).toEqual({});
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("live host active changes follow legacy and canonical spellings and removals", () => {
+    const env = isolatedHome();
+    try {
+      fs.writeFileSync(path.join(env.agent, "auto-approve.json"), JSON.stringify({ active: true }));
+      const pluginsDir = path.join(env.home, ".omp", "plugins");
+      fs.mkdirSync(pluginsDir, { recursive: true });
+      const hostFile = path.join(pluginsDir, "omp-plugins.lock.json");
+      const projectDir = path.join(env.cwd, ".omp");
+      fs.mkdirSync(projectDir, { recursive: true });
+      const overrideFile = path.join(projectDir, "plugin-overrides.json");
+      const writeUser = (settings: unknown) =>
+        fs.writeFileSync(hostFile, JSON.stringify({ settings: { "auto-approve": settings } }));
+      const writeProject = (settings: unknown) =>
+        fs.writeFileSync(overrideFile, JSON.stringify({ settings: { "auto-approve": settings } }));
+
+      writeUser({ enabled: false });
+      writeProject({ active: true });
+      const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
+      expect(store.config.active).toBe(true);
+      writeProject({ enabled: false });
+      expect(store.config.active).toBe(false);
+      writeProject({ active: true, enabled: false });
+      expect(store.config.active).toBe(true);
+      fs.unlinkSync(overrideFile);
+      expect(store.config.active).toBe(false); // user legacy revealed
+      writeUser({ active: "yes" });
+      expect(store.config.active).toBe(true); // invalid dropped, JSON revealed
+      writeUser({ enabled: false });
+      expect(store.config.active).toBe(false);
+      writeUser({ active: false, enabled: true });
+      expect(store.config.active).toBe(false); // active wins in the same layer
+      fs.unlinkSync(hostFile);
+      expect(store.config.active).toBe(true); // JSON revealed
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("live host active re-applies when legacy becomes canonical at the same value", () => {
+    const env = isolatedHome();
+    try {
+      const pluginsDir = path.join(env.home, ".omp", "plugins");
+      fs.mkdirSync(pluginsDir, { recursive: true });
+      const hostFile = path.join(pluginsDir, "omp-plugins.lock.json");
+      const writeUser = (settings: unknown) =>
+        fs.writeFileSync(hostFile, JSON.stringify({ settings: { "auto-approve": settings } }));
+
+      writeUser({ enabled: true });
+      const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
+      expect(store.config.active).toBe(true);
+      store.update({ active: false }); // slash off
+      expect(store.config.active).toBe(false);
+      writeUser({ enabled: true, active: true }); // canonical alongside legacy, same value
+      expect(store.config.active).toBe(true);
+
+      writeUser({ enabled: false });
+      expect(store.config.active).toBe(false);
+      store.update({ active: true }); // slash on
+      expect(store.config.active).toBe(true);
+      writeUser({ enabled: false, active: false }); // canonical alongside legacy, same value
+      expect(store.config.active).toBe(false);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("active removal re-applies the revealed legacy value at the same boolean", () => {
+    const env = isolatedHome();
+    try {
+      const pluginsDir = path.join(env.home, ".omp", "plugins");
+      fs.mkdirSync(pluginsDir, { recursive: true });
+      const hostFile = path.join(pluginsDir, "omp-plugins.lock.json");
+      const projectDir = path.join(env.cwd, ".omp");
+      fs.mkdirSync(projectDir, { recursive: true });
+      const overrideFile = path.join(projectDir, "plugin-overrides.json");
+      const writeUser = (settings: unknown) =>
+        fs.writeFileSync(hostFile, JSON.stringify({ settings: { "auto-approve": settings } }));
+      const writeProject = (settings: unknown) =>
+        fs.writeFileSync(overrideFile, JSON.stringify({ settings: { "auto-approve": settings } }));
+
+      writeUser({ enabled: true });
+      writeProject({ active: true });
+      const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
+      expect(store.config.active).toBe(true);
+      store.update({ active: false }); // slash off
+      fs.unlinkSync(overrideFile); // user legacy revealed at the same value
+      expect(store.config.active).toBe(true);
+
+      writeUser({ enabled: true, active: true });
+      store.update({ active: false }); // slash off again
+      writeUser({ enabled: true }); // canonical removed, legacy revealed
+      expect(store.config.active).toBe(true);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("unrelated, shadowed, and ignored-legacy host edits do not undo a slash choice", () => {
+    const env = isolatedHome();
+    try {
+      const pluginsDir = path.join(env.home, ".omp", "plugins");
+      fs.mkdirSync(pluginsDir, { recursive: true });
+      const hostFile = path.join(pluginsDir, "omp-plugins.lock.json");
+      const projectDir = path.join(env.cwd, ".omp");
+      fs.mkdirSync(projectDir, { recursive: true });
+      const overrideFile = path.join(projectDir, "plugin-overrides.json");
+      const writeUser = (settings: unknown) =>
+        fs.writeFileSync(hostFile, JSON.stringify({ settings: { "auto-approve": settings } }));
+      const writeProject = (settings: unknown) =>
+        fs.writeFileSync(overrideFile, JSON.stringify({ settings: { "auto-approve": settings } }));
+
+      writeUser({ active: true });
+      writeProject({ active: false });
+      const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
+      expect(store.config.active).toBe(false);
+      store.update({ active: true }); // slash on
+      writeProject({ active: false, display: "both" }); // unrelated edit
+      expect(store.config.active).toBe(true);
+      expect(store.config.display).toBe("both");
+      writeUser({ active: false }); // shadowed lower-layer edit
+      expect(store.config.active).toBe(true);
+      writeProject({ active: true, enabled: false });
+      expect(store.config.active).toBe(true);
+      store.update({ active: false }); // slash off
+      writeProject({ active: true, enabled: true }); // ignored legacy mutation, active present
+      expect(store.config.active).toBe(false);
     } finally {
       env.cleanup();
     }
@@ -452,6 +679,42 @@ describe("selective persist", () => {
     }
   });
 
+  test("persisting active retires legacy enabled but preserves unrelated keys", () => {
+    const env = isolatedHome();
+    try {
+      fs.writeFileSync(
+        path.join(env.agent, "auto-approve.json"),
+        JSON.stringify({ enabled: true, display: "marker", custom: "keep" }),
+      );
+      const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
+      store.update({ active: false });
+      store.persist();
+      expect(JSON.parse(fs.readFileSync(store.configPath, "utf-8"))).toEqual({
+        display: "marker",
+        custom: "keep",
+        active: false,
+      });
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  test("persisting an unrelated key preserves a legacy enabled value", () => {
+    const env = isolatedHome();
+    try {
+      fs.writeFileSync(path.join(env.agent, "auto-approve.json"), JSON.stringify({ enabled: false }));
+      const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
+      store.update({ display: "off" });
+      store.persist();
+      expect(JSON.parse(fs.readFileSync(store.configPath, "utf-8"))).toEqual({
+        enabled: false,
+        display: "off",
+      });
+    } finally {
+      env.cleanup();
+    }
+  });
+
   test("persist with no dirty keys does not rewrite the file", () => {
     const env = isolatedHome();
     try {
@@ -472,10 +735,10 @@ describe("selective persist", () => {
       const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
       store.update({ timeoutMs: 1234 }); // not persistable
       expect(store.config.timeoutMs).toBe(DEFAULT_CONFIG.timeoutMs); // non-persistable keys are not applied at runtime
-      store.update({ enabled: false });
+      store.update({ active: false });
       store.persist();
       const onDisk = JSON.parse(fs.readFileSync(path.join(env.agent, "auto-approve.json"), "utf-8"));
-      expect(onDisk.enabled).toBe(false);
+      expect(onDisk.active).toBe(false);
       expect(onDisk.timeoutMs, "file keeps its value when the runtime-only write is ignored").toBeUndefined();
     } finally {
       env.cleanup();
@@ -529,7 +792,7 @@ describe("package.json settings schema parity", () => {
     const schemaKeys = Object.keys(settings).sort();
     expect(schemaKeys).toEqual([...HOST_SETTING_KEYS].sort());
     for (const key of Object.keys(settings)) {
-      const spec = settings[key as "enabled"];
+      const spec = settings[key as "active"];
       const runtimeDefault = DEFAULT_CONFIG[key as keyof typeof DEFAULT_CONFIG];
       expect(spec?.default).toBe(runtimeDefault);
     }
@@ -541,6 +804,6 @@ describe("package.json settings schema parity", () => {
     expect(settings.scriptReview?.values).toEqual(["off", "judge", "tiny", "small"]);
     expect(settings.scriptReview?.values).toEqual([...SCRIPT_REVIEW_VALUES]);
     expect(settings.scriptReview?.type).toBe("enum");
-    expect(settings.enabled?.type).toBe("boolean");
+    expect(settings.active?.type).toBe("boolean");
   });
 });
