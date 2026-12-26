@@ -64,9 +64,9 @@
       },
       "scriptReview": {
         "default": "tiny",
-        "description": "Starting tier for detected scripts: judge uses the judge-first path; tiny starts at @tiny; smol starts directly at @smol. The effective entry tier is capped by escalation.",
+        "description": "Script review entry: off disables script analysis and uses ordinary judge-first review; judge uses judge-first script review; tiny starts at @tiny; small starts directly at @smol. The effective entry tier is capped by escalation.",
         "type": "enum",
-        "values": ["judge", "tiny", "smol"]
+        "values": ["off", "judge", "tiny", "small"]
       },
       "fallback": {
         "default": "block",
@@ -90,5 +90,5 @@
     "test": "bun test src",
     "typecheck": "tsc --noEmit"
   },
-  "version": "1.12.0"
+  "version": "1.14.0"
 }

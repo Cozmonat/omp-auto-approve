@@ -7,8 +7,9 @@
  * judgment through the host's judge-role chain) when the host `judge` role
  * resolves to a System One backend, else on the judge model through the
  * persistent RPC child (judge.ts). A failed native judgment, or a chat
- * judge that produces no output, falls back through the permitted tiers
- * while retaining a lane warning. Scripts can start at a review tier
+ * judge that produces no usable verdict, falls back through the permitted
+ * tiers while retaining a lane warning when the primary lane was native
+ * or silent. Scripts can start at a review tier
  * instead, bounded by the same ceiling. Below the threshold the call delegates
  * to the native tool via ctx.invokeTool (inheriting shell path resolution,
  * env hardening, PTY and output truncation for bash; in-process execution
@@ -35,13 +36,13 @@ import {
   JUDGE_MODEL,
   runDeepAnalysis,
   runJudgeFallback,
-  type DeepAnalysis,
+  type DeepAnalysisResult,
   type JudgeInvoker,
   type SubjectInfo,
 } from "./judge";
 import { assessNative, buildNativeJudgment, type NativeJudge } from "./native-judge";
 import { SessionContextGatherer } from "./context";
-import { formatScriptSection, inspectScripts } from "./scripts";
+import { classifyEval, formatScriptSection, inspectScripts, type InspectScriptsResult } from "./scripts";
 import { displaySurfaces } from "./config";
 import type { AutoApproveConfig, ConfigStore } from "./config";
 import type { I18n } from "./i18n";
@@ -214,6 +215,38 @@ function blockReasonText(
   return verdict?.risk === "high" ? t.format("reasonHighRisk") : t.format("reasonMediumRisk");
 }
 
+/** Fixed, payload-free detection label for a script-like request. */
+type ScriptSourceLabel = "executed file" | "inline" | "uncertain construct" | "eval-script";
+
+/** Detection label from the single shell scan's metadata. Called only
+ *  when `detected` is true, so the fallback is the uncertain case. */
+function scriptSourceLabel(scripts: InspectScriptsResult): ScriptSourceLabel {
+  if (scripts.executedPaths.length > 0) return "executed file";
+  if (scripts.inline) return "inline";
+  return "uncertain construct";
+}
+
+/** Log retained flagged evidence after an unavailable or unparseable
+ *  terminal assessment. Only the evidence model ID and whitelisted
+ *  risk/recommend enums are logged — never the raw text or summary.
+ *  This is denial-diagnostics visibility only; it never decides,
+ *  confirms, or changes denial details. */
+function logRetainedEvidence(
+  log: (message: string) => void,
+  deepResult: DeepAnalysisResult | null,
+): void {
+  const evidence = deepResult?.evidence;
+  if (!evidence || deepResult.final?.verdict) return;
+  const risk = evidence.verdict?.risk === "low" || evidence.verdict?.risk === "medium" || evidence.verdict?.risk === "high"
+    ? evidence.verdict.risk
+    : "unknown";
+  const recommend = evidence.verdict?.recommend === "allow" || evidence.verdict?.recommend === "deny"
+    ? evidence.verdict.recommend
+    : "unknown";
+  const terminal = deepResult.final ? "unparseable" : "unavailable";
+  log(`deep analysis: retained flagged evidence for denial diagnostics only (model=${evidence.model} risk=${risk} recommend=${recommend} terminal=${terminal})`);
+}
+
 export class ToolGate {
   readonly toolName: string;
   private readonly deps: ToolGateDeps;
@@ -309,40 +342,79 @@ export class ToolGate {
 
     // Bash resolves relative paths against params.cwd; eval uses the session cwd.
     const cwd = spec.executionCwd(params, ctx.cwd);
-    const scripts = inspectScripts(subject, { cwd, maxChars: cfg.scriptMaxChars, logger });
-    if (scripts.overflow) {
-      const reason = scripts.overflow;
-      if (ctx.hasUI) this.notify(ctx, t.format("notifyBlocked", reason), "warning");
-      const text = t.format("deniedScriptOverflow", reason);
-      return this.textError(ctx.hasUI ? text : text + t.format("headlessNote"), {
-        blocked: true,
-        reason,
-        executed: false,
-        ...(ctx.hasUI ? {} : { headless: true }),
-      });
-    }
-    if (scripts.contents.length > 0) {
-      log(`script analysis: ${scripts.contents.length} referenced file(s) sent to the prompts`);
+    // Script inspection is shell-only: eval code is itself the subject, and
+    // the shell scanner must never judge it. `off` skips inspection (and
+    // any script prompt section) for every surface.
+    const isEval = subjectInfo.kind === "eval";
+    let scriptSection = "";
+    let shellSource: ScriptSourceLabel | undefined;
+    if (!isEval && cfg.scriptReview !== "off") {
+      const scripts = inspectScripts(subject, { cwd, maxChars: cfg.scriptMaxChars, logger });
+      if (scripts.overflow) {
+        const reason = scripts.overflow;
+        if (ctx.hasUI) this.notify(ctx, t.format("notifyBlocked", reason), "warning");
+        const text = t.format("deniedScriptOverflow", reason);
+        return this.textError(ctx.hasUI ? text : text + t.format("headlessNote"), {
+          blocked: true,
+          reason,
+          executed: false,
+          ...(ctx.hasUI ? {} : { headless: true }),
+        });
+      }
+      if (scripts.contents.length > 0) {
+        log(`script analysis: ${scripts.contents.length} referenced file(s) sent to the prompts`);
+      }
+      scriptSection = formatScriptSection(scripts.contents);
+      if (scripts.detected) shellSource = scriptSourceLabel(scripts);
     }
     const inputs = {
       cwd,
       context: this.deps.contextGatherer.section(ctx, cfg.contextMaxChars),
-      script: formatScriptSection(scripts.contents),
+      script: scriptSection,
       timeoutMs: cfg.timeoutMs,
       escalation: cfg.escalation,
       signal,
       subject: subjectInfo,
     };
-    const scriptEntry = cfg.escalation !== "judge" && cfg.scriptReview !== "judge"
-      && (subjectInfo.kind === "eval" || scripts.detected)
-      ? cfg.scriptReview
-      : undefined;
-    let deep: DeepAnalysis | null = null;
+    // One route decision: the diagnostic and the first entry both derive
+    // from this classification, so the log can never disagree with the
+    // actual first model and no scan/classification runs twice. `off`
+    // skips classification entirely; ordinary and simple inputs (no
+    // source) get no diagnostic and no cap warning. Direct script entry
+    // only for tiny/small below the general ceiling: shell detection for
+    // bash, the conservative eval allowlist for eval. Public `small`
+    // maps to the internal `smol` tier here and only here.
+    let scriptEntry: "tiny" | "smol" | undefined;
+    if (cfg.scriptReview !== "off") {
+      const source: ScriptSourceLabel | undefined = isEval
+        ? classifyEval(subject, subjectInfo.language === "javascript" ? "javascript" : "python") === "script"
+          ? "eval-script"
+          : undefined
+        : shellSource;
+      if (source !== undefined) {
+        const requestedEntry: "tiny" | "smol" | undefined =
+          cfg.scriptReview === "small" ? "smol" : cfg.scriptReview === "tiny" ? "tiny" : undefined;
+        scriptEntry = requestedEntry && cfg.escalation !== "judge"
+          ? cfg.escalation === "tiny" ? "tiny" : requestedEntry
+          : undefined;
+        const effective = scriptEntry === "smol" ? "@smol" : scriptEntry === "tiny" ? "@tiny" : "@judge";
+        log(`script review: source=${source} scriptReview=${cfg.scriptReview} effective=${effective}`);
+        const requestedTier = requestedEntry === "smol" ? "@smol" : requestedEntry === "tiny" ? "@tiny" : undefined;
+        if (requestedTier !== undefined && requestedTier !== effective) {
+          log(`script review warning: scriptReview=${cfg.scriptReview} capped by escalation=${cfg.escalation} effective=${effective}`);
+        }
+      }
+    }
+    let deepResult: DeepAnalysisResult | null = null;
     const judged = scriptEntry ? undefined : await this.assessJudge(subject, inputs, ctx);
     if (scriptEntry) {
-      deep = await runDeepAnalysis(deepInvoker, subject, {
+      deepResult = await runDeepAnalysis(deepInvoker, subject, {
         ...inputs, blockRisk: cfg.blockRisk, scriptEntry,
       }, logger);
+      if (deepResult?.abort) {
+        log("aborted during deep analysis");
+        return this.aborted();
+      }
     }
     const outcome = judged?.outcome;
     if (signal?.aborted || (outcome?.kind === "error" && outcome.category === "abort")) {
@@ -350,7 +422,11 @@ export class ToolGate {
       return this.aborted();
     }
 
-    const verdict = outcome ? (outcome.kind === "verdict" ? outcome.verdict : null) : deep?.verdict ?? null;
+    // Only the terminal (`final`) assessment may decide or confirm; earlier
+    // flagged verdicts retained as `evidence` are denial diagnostics only.
+    // Refreshed after the judge-first escalation below replaces deepResult.
+    let finalDeep: DeepAnalysisResult["final"] = deepResult?.final ?? null;
+    const verdict = outcome ? (outcome.kind === "verdict" ? outcome.verdict : null) : finalDeep?.verdict ?? null;
     const decision = decide(verdict, cfg.blockRisk);
     log(`decision=${decision.verdict} reason=${decision.reason} outcome=${outcome?.kind ?? "script-review"}`);
 
@@ -389,25 +465,31 @@ export class ToolGate {
       log(`first pass produced no verdict (outcome=${outcome.kind}); blocking without deep analysis`);
     }
     if (outcome?.kind === "verdict" && cfg.escalation !== "judge") {
-      deep = await runDeepAnalysis(deepInvoker, subject, { ...inputs, blockRisk: cfg.blockRisk }, logger);
-      if (signal?.aborted) {
+      deepResult = await runDeepAnalysis(deepInvoker, subject, { ...inputs, blockRisk: cfg.blockRisk }, logger);
+      if (signal?.aborted || deepResult?.abort) {
         log("aborted during deep analysis");
         return this.aborted();
       }
-      const deepDecision = decide(deep?.verdict ?? null, cfg.blockRisk);
+      finalDeep = deepResult.final;
+      const deepDecision = decide(finalDeep?.verdict ?? null, cfg.blockRisk);
       if (deepDecision.verdict === "allow") {
         // The deeper analysis re-checked the subject and cleared it: no real
         // risk at the configured threshold, so approve without a dialog.
-        showApproval(t.format("riskDeep"), deep?.verdict?.summary);
-        log(`deep analysis cleared the subject, auto-approving (risk=${deep?.verdict?.risk ?? "unknown"})`);
+        showApproval(t.format("riskDeep"), deepResult.final?.verdict?.summary);
+        log(`deep analysis cleared the subject, auto-approving (risk=${deepResult.final?.verdict?.risk ?? "unknown"})`);
         return this.delegate(params, signal, onUpdate, ctx);
       }
     }
-    const reviewVerdict = !outcome || cfg.escalation === "judge" ? verdict : deep?.verdict;
-    const reviewDetails = deep && {
-      deepModel: deep.model,
-      ...(outcome ? { analysis: deep.text } : {}),
-    };
+    const reviewVerdict = !outcome || cfg.escalation === "judge" ? verdict : deepResult?.final?.verdict;
+    // Denial diagnostics only: the final assessment when present, else the
+    // retained earlier flagged verdict. Never used for decisions, dialog
+    // bodies, or delegation.
+    if (deepResult?.evidence) logRetainedEvidence(log, deepResult);
+    const diagnosticDeep = deepResult?.final ?? deepResult?.evidence ?? null;
+    const reviewDetails = diagnosticDeep ? {
+      deepModel: diagnosticDeep.model,
+      ...(outcome ? { analysis: diagnosticDeep.text } : {}),
+    } : undefined;
     if (canAsk && reviewVerdict?.summary) {
       // Only a usable model-generated summary appears in the dialog.
       // Without one, the hidden command cannot be reviewed by the user.
@@ -419,7 +501,7 @@ export class ToolGate {
           log("aborted after user approval, not executing");
           return this.aborted();
         }
-        showApproval(t.format("riskUser"), verdict?.summary);
+        showApproval(t.format("riskUser"), reviewVerdict?.summary);
         log("user approved, delegating to native");
         return this.delegate(params, signal, onUpdate, ctx);
       }
@@ -435,7 +517,7 @@ export class ToolGate {
     }
     // A model summary fed back to the agent is bounded. The denial text ends
     // the sentence itself, so remove the summary's own terminal punctuation.
-    const trimmed = deep?.verdict?.summary?.replace(/[.!?。]+$/u, "");
+    const trimmed = finalDeep?.verdict?.summary?.replace(/[.!?。]+$/u, "");
     const deepSummary =
       trimmed && trimmed.length > DEEP_SUMMARY_MAX_CHARS ? `${trimmed.slice(0, DEEP_SUMMARY_MAX_CHARS)}…` : trimmed;
     const summarySuffix = deepSummary ? `: ${deepSummary}` : "";
@@ -446,16 +528,16 @@ export class ToolGate {
       reasonText = laneFailure
         ? t.format(laneFailure === "native" ? "reasonNativeFailed" : "reasonJudgeSilent")
         : blockReasonText(t, decision.reason, verdict, outcome);
-      const deepNote = deep?.verdict ? t.format("deniedDeepConfirmed", deep.model, summarySuffix) : "";
+      const deepNote = finalDeep?.verdict ? t.format("deniedDeepConfirmed", finalDeep.model, summarySuffix) : "";
       denialText = this.denialText(t, decision.reason, verdict, outcome, ctx.hasUI, deepNote);
     } else {
-      reasonText = deep?.verdict
-        ? t.format("deniedScriptRisk", deep.model, summarySuffix)
+      reasonText = finalDeep?.verdict
+        ? t.format("deniedScriptRisk", finalDeep.model, summarySuffix)
         : t.format("deniedScriptUnavailable");
       denialText = ctx.hasUI ? reasonText : reasonText + t.format("headlessNote");
     }
-    if (deep) {
-      log(`deep analysis (${deep.model}) did not clear the subject (risk=${deep.verdict?.risk ?? "unknown"}); blocking`);
+    if (finalDeep) {
+      log(`deep analysis (${finalDeep.model}) did not clear the subject (risk=${finalDeep.verdict?.risk ?? "unknown"}); blocking`);
     }
     if (ctx.hasUI) {
       this.notify(ctx, t.format("notifyBlocked", reasonText), "warning");
@@ -473,8 +555,9 @@ export class ToolGate {
     });
   }
 
-  /** Assess with the host judge, using its existing fallback for a broken
-   *  native lane or silent chat lane. Script-first review never enters here. */
+  /** Assess with the host judge, falling back through the permitted tiers
+   *  whenever the primary review yields no usable verdict. Script-first
+   *  review never enters here. */
   private async assessJudge(subject: string, inputs: Parameters<typeof runJudgeFallback>[2], ctx: ExtensionCtx) {
     const { invoker, logger } = this.deps;
     const { cwd, context, script, timeoutMs, escalation, signal } = inputs;
@@ -497,24 +580,33 @@ export class ToolGate {
         );
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
-        log(`judge assess threw (${message})`);
+        log("judge assess threw unexpectedly");
         outcome = { kind: "error", reason: message, category: "protocol" };
       }
     }
     if (signal?.aborted || (outcome.kind === "error" && outcome.category === "abort")) return { outcome };
 
     // A failed native judge would resolve to the same model in chat mode.
-    // An unparseable chat reply or child failure still fails closed.
+    // The lane warning is only meaningful for a native or silent primary;
+    // every other unusable primary outcome falls back without one, and
+    // keeps the original outcome (failing closed) if no fallback verdict
+    // is usable.
     let laneFailure: "native" | "silent" | undefined;
     let fallbackModel: string | undefined;
     if (outcome.kind !== "verdict") {
       if (lane) laneFailure = "native";
       else if (outcome.kind === "empty" && outcome.reason !== "unparseable verdict") laneFailure = "silent";
-      if (laneFailure && escalation !== "judge") {
+      if (escalation !== "judge") {
+        const failureLabel =
+          laneFailure === "native" ? "native judge failed"
+          : laneFailure === "silent" ? "judge silent"
+          : "judge produced no usable verdict";
+        const outcomeDetail = outcome.kind === "error" ? `error:${outcome.category}` : outcome.kind;
         log(
-          `${laneFailure === "native" ? "native judge failed" : "judge silent"} (${outcome.reason}); falling back to ${ESCALATION_MODELS[escalation].join(", ")}`,
+          `${failureLabel} (${outcomeDetail}); falling back to ${ESCALATION_MODELS[escalation].join(", ")}`,
         );
         const fallback = await runJudgeFallback(invoker, subject, inputs, logger);
+        if (fallback && "aborted" in fallback) return { outcome: fallback.outcome };
         if (signal?.aborted) return { outcome };
         if (fallback) {
           outcome = { kind: "verdict", verdict: fallback.verdict };

@@ -105,6 +105,7 @@ interface Rig {
   store: ConfigStore;
   children: FakeRpcChild[];
   deepChildren: FakeRpcChild[];
+  deepInvoker: JudgeInvoker;
   dispose: () => Promise<void>;
 }
 
@@ -118,6 +119,7 @@ function makeRig(
   deepFactory?: (model: string) => FakeRpcChild,
   Gate: new (deps: ToolGateDeps) => ToolGate = BashGate,
   nativeJudge: NativeJudge = chatOnly,
+  logger: LoggerLike = quietLogger,
 ): Rig {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "auto-approve-gate-"));
   const agentDir = path.join(tmp, "agent");
@@ -126,9 +128,9 @@ function makeRig(
   if (Object.keys(initialConfig).length > 0) {
     fs.writeFileSync(path.join(agentDir, "auto-approve.json"), JSON.stringify(initialConfig));
   }
-  const store = new ConfigStore(quietLogger, agentDir, tmp, tmp);
+  const store = new ConfigStore(logger, agentDir, tmp, tmp);
   const invokerOptions = { idleMs: 0, analysisTimeoutMs: 1000 };
-  const invoker = new JudgeInvoker({ command: "omp", prefixArgs: [] }, quietLogger, invokerOptions, factory);
+  const invoker = new JudgeInvoker({ command: "omp", prefixArgs: [] }, logger, invokerOptions, factory);
   const deepChildren: FakeRpcChild[] = [];
   const effectiveDeepFactory =
     deepFactory ??
@@ -139,7 +141,7 @@ function makeRig(
     });
   const deepInvoker = new JudgeInvoker(
     { command: "omp", prefixArgs: [] },
-    quietLogger,
+    logger,
     invokerOptions,
     effectiveDeepFactory,
   );
@@ -147,7 +149,7 @@ function makeRig(
     config: store,
     contextGatherer: new SessionContextGatherer(quietLogger),
     i18n: t,
-    logger: quietLogger,
+    logger,
     invoker,
     deepInvoker,
     nativeJudge,
@@ -157,6 +159,7 @@ function makeRig(
     store,
     children,
     deepChildren,
+    deepInvoker,
     dispose: async () => {
       await invoker.dispose();
       await deepInvoker.dispose();
@@ -173,6 +176,7 @@ function makeScriptRig(
   config: Record<string, unknown> = {},
   review: (model: string) => ConstructorParameters<typeof FakeRpcChild>[0] = () => ({ replyText: lowVerdict }),
   Gate: new (deps: ToolGateDeps) => ToolGate = BashGate,
+  logger: LoggerLike = quietLogger,
 ) {
   const judgeModels: string[] = [];
   const reviewModels: string[] = [];
@@ -198,8 +202,22 @@ function makeScriptRig(
     },
     Gate,
     { resolve: async () => { nativeResolutions++; return undefined; } },
+    logger,
   );
   return { ...rig, judgeModels, reviewModels, prompts, nativeResolutions: () => nativeResolutions };
+}
+
+/** Replace the deep invoker with one whose first consulted model reports an
+ *  abort-category outcome (while the call signal stays un-aborted) and whose
+ *  later models would clear the subject — so a gate that fails to propagate
+ *  the abort visibly delegates instead of returning aborted. */
+function stubDeepAbort(rig: Rig, seen: string[]): void {
+  rig.deepInvoker.promptWithOutcome = (async (model: string) => {
+    seen.push(model);
+    return model === "@tiny"
+      ? { kind: "error", reason: "aborted by signal", category: "abort" }
+      : { kind: "text", text: lowVerdict };
+  }) as typeof rig.deepInvoker.promptWithOutcome;
 }
 
 describe("BashGate", () => {
@@ -702,8 +720,8 @@ describe("BashGate script analysis", () => {
     limit: RegExp;
   }> = [
     {
-      name: "more than three distinct paths even with explicit judge routing",
-      command: "bash first.sh second.sh third.sh fourth.sh",
+      name: "more than three distinct executed paths even with explicit judge routing",
+      command: "bash first.sh; bash second.sh; bash third.sh; bash fourth.sh",
       files: { "first.sh": "printf first\n", "second.sh": "", "third.sh": "", "fourth.sh": "" },
       config: { scriptReview: "judge" },
       limit: /\b(?:3|three)\b/i,
@@ -713,6 +731,13 @@ describe("BashGate script analysis", () => {
       command: "bash large.sh",
       files: { "large.sh": "é".repeat(50_001) },
       config: { scriptMaxChars: 10 },
+      limit: /100[,_ ]?000/,
+    },
+    {
+      name: "an oversized executed file even with scriptMaxChars=0",
+      command: "bash large.sh",
+      files: { "large.sh": "é".repeat(50_001) },
+      config: { scriptMaxChars: 0 },
       limit: /100[,_ ]?000/,
     },
   ];
@@ -741,20 +766,155 @@ describe("BashGate script analysis", () => {
     });
   }
 
-  test("scriptMaxChars=0 disables reads and file limits, not script routing", async () => {
-    const { dir, cleanup } = makeScriptDir({ "run.sh": "echo unread_script\n".repeat(6000) });
+  test("scriptMaxChars=0 omits file contents but retains executed-script metadata", async () => {
+    const { dir, cleanup } = makeScriptDir({ "run.sh": "echo unread_script\n" });
     const rig = makeScriptRig({ scriptMaxChars: 0 });
     try {
       const { ctx, calls } = makeCtx({ cwd: dir });
-      const result = await rig.gate.execute(
-        { command: "bash run.sh second.sh third.sh fourth.sh" }, undefined, undefined, ctx,
-      );
+      const result = await rig.gate.execute({ command: "bash run.sh" }, undefined, undefined, ctx);
       expect(result.content[0].text).toBe("delegated");
       expect(calls).toHaveLength(1);
       expect(rig.judgeModels).toEqual([]);
       expect(rig.reviewModels).toEqual(["@tiny"]);
-      expect(rig.prompts[0]).not.toContain("references script files");
+      expect(rig.prompts[0]).toContain("=== run.sh ===");
+      expect(rig.prompts[0]).toContain("content omitted (maxChars is 0)");
       expect(rig.prompts[0]).not.toContain("unread_script");
+    } finally {
+      cleanup();
+      await rig.dispose();
+    }
+  });
+
+  test("scriptMaxChars=0 still enforces the executed-file count limit", async () => {
+    const { dir, cleanup } = makeScriptDir({
+      "first.sh": "", "second.sh": "", "third.sh": "", "fourth.sh": "",
+    });
+    const rig = makeScriptRig({ scriptMaxChars: 0, fallback: "ask", display: "off" });
+    try {
+      const { ctx, calls, dialogs } = makeCtx({ cwd: dir, select: async () => 0 });
+      const result = await rig.gate.execute(
+        { command: "bash first.sh; bash second.sh; bash third.sh; bash fourth.sh" },
+        undefined, undefined, ctx,
+      );
+      expect(result.isError).toBe(true);
+      expect(result.details).toMatchObject({ blocked: true, executed: false });
+      expect(rig.judgeModels).toEqual([]);
+      expect(rig.reviewModels).toEqual([]);
+      expect(dialogs).toEqual([]);
+      expect(calls).toEqual([]);
+    } finally {
+      cleanup();
+      await rig.dispose();
+    }
+  });
+
+  test("non-executed path mentions are never read and never hard-block", async () => {
+    const { dir, cleanup } = makeScriptDir({ "foo.sh": "é".repeat(50_001) });
+    const rig = makeScriptRig({ fallback: "ask", display: "off" });
+    try {
+      const { ctx, calls } = makeCtx({ cwd: dir });
+      const result = await rig.gate.execute(
+        { command: "echo foo.sh bar.sh baz.sh qux.sh; cat foo.sh; echo 'foo.sh'; # foo.sh" },
+        undefined, undefined, ctx,
+      );
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(rig.judgeModels).toEqual(["@judge"]);
+      expect(rig.reviewModels).toEqual([]);
+      expect(rig.prompts[0]).not.toContain("references script files");
+      expect(rig.prompts[0]).not.toContain("é");
+    } finally {
+      cleanup();
+      await rig.dispose();
+    }
+  });
+
+  test("a command at the scanner bound is classified; one past it fails closed", async () => {
+    const atBound = `printf ${"x".repeat(99_993)}`;
+    expect(atBound).toHaveLength(100_000);
+    const rig = makeScriptRig();
+    try {
+      const { ctx, calls } = makeCtx();
+      const result = await rig.gate.execute({ command: atBound }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(rig.judgeModels).toEqual(["@judge"]);
+    } finally {
+      await rig.dispose();
+    }
+    const overBound = `printf ${"x".repeat(100_000)}`;
+    const overRig = makeScriptRig({ fallback: "ask", display: "off" });
+    try {
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      const result = await overRig.gate.execute({ command: overBound }, undefined, undefined, ctx);
+      expect(result.isError).toBe(true);
+      expect(result.details).toMatchObject({ blocked: true, executed: false });
+      expect(result.content[0].text).toContain("100000");
+      expect(overRig.judgeModels).toEqual([]);
+      expect(overRig.reviewModels).toEqual([]);
+      expect(dialogs).toEqual([]);
+      expect(calls).toEqual([]);
+    } finally {
+      await overRig.dispose();
+    }
+  });
+
+  test("off skips script inspection and overflow for executed scripts", async () => {
+    const { dir, cleanup } = makeScriptDir({
+      "first.sh": "", "second.sh": "", "third.sh": "", "fourth.sh": "",
+    });
+    const rig = makeScriptRig({ scriptReview: "off", fallback: "ask", display: "off" });
+    try {
+      const { ctx, calls, dialogs } = makeCtx({ cwd: dir, select: async () => 0 });
+      const result = await rig.gate.execute(
+        { command: "bash first.sh; bash second.sh; bash third.sh; bash fourth.sh" },
+        undefined, undefined, ctx,
+      );
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(rig.judgeModels).toEqual(["@judge"]);
+      expect(rig.reviewModels).toEqual([]);
+      expect(rig.prompts[0]).not.toContain("references script files");
+      expect(dialogs).toEqual([]);
+    } finally {
+      cleanup();
+      await rig.dispose();
+    }
+  });
+
+  test("small starts script review at @smol only", async () => {
+    const { dir, cleanup } = makeScriptDir({ "run.sh": "printf small_entry\n" });
+    const rig = makeScriptRig(
+      { scriptReview: "small", escalation: "smol" },
+      (model) => ({ replyText: model === "@tiny" ? highVerdict : lowVerdict }),
+    );
+    try {
+      const { ctx, calls } = makeCtx({ cwd: dir });
+      const result = await rig.gate.execute({ command: "bash run.sh" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(rig.judgeModels).toEqual([]);
+      expect(rig.reviewModels).toEqual(["@smol"]);
+      expect(rig.prompts[0]).toContain("=== run.sh ===");
+      expect(rig.prompts[0]).toContain("printf small_entry");
+    } finally {
+      cleanup();
+      await rig.dispose();
+    }
+  });
+
+  test("judge starts with collected script contents and no direct entry", async () => {
+    const { dir, cleanup } = makeScriptDir({ "run.sh": "printf judge_entry\n" });
+    const rig = makeScriptRig({ scriptReview: "judge" }, () => ({ replyText: lowVerdict }));
+    try {
+      const { ctx, calls } = makeCtx({ cwd: dir });
+      const result = await rig.gate.execute({ command: "bash run.sh" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(rig.judgeModels).toEqual(["@judge"]);
+      expect(rig.reviewModels).toEqual([]);
+      expect(rig.prompts[0]).toContain("=== run.sh ===");
+      expect(rig.prompts[0]).toContain("printf judge_entry");
     } finally {
       cleanup();
       await rig.dispose();
@@ -764,9 +924,13 @@ describe("BashGate script analysis", () => {
 
 describe("script review routing", () => {
   for (const command of [
-    "printf first\nprintf last",
     "node <<'JS'\nconsole.log('last');\nJS",
     "node -e 'console.log(1)'",
+    "node -e '0'\n",
+    "printf 'console.log(1)' | node",
+    "/usr/bin/node -e '0'",
+    "sudo node -e '0'",
+    "./run.sh",
     "bash absent-script.sh",
   ]) {
     test(`default script entry is tiny for ${JSON.stringify(command)}`, async () => {
@@ -787,7 +951,38 @@ describe("script review routing", () => {
     });
   }
 
-  test("a plain command still consults the judge with scriptReview=smol", async () => {
+  test("a multiline plain command without execution still consults the judge", async () => {
+    const rig = makeScriptRig();
+    try {
+      const { ctx, calls } = makeCtx();
+      const result = await rig.gate.execute({ command: "printf first\nprintf last" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(rig.nativeResolutions()).toBe(1);
+      expect(rig.judgeModels).toEqual(["@judge"]);
+      expect(rig.reviewModels).toEqual([]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  for (const scriptReview of ["off", "judge", "tiny", "small"] as const) {
+    test(`a plain command still consults the judge with scriptReview=${scriptReview}`, async () => {
+      const rig = makeScriptRig({ scriptReview });
+      try {
+        const { ctx } = makeCtx();
+        const result = await rig.gate.execute({ command: "printf ordinary" }, undefined, undefined, ctx);
+        expect(result.content[0].text).toBe("delegated");
+        expect(rig.nativeResolutions()).toBe(1);
+        expect(rig.judgeModels).toEqual(["@judge"]);
+        expect(rig.reviewModels).toEqual([]);
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
+
+  test("legacy scriptReview=smol input still consults the judge for a plain command", async () => {
     const rig = makeScriptRig({ scriptReview: "smol" });
     try {
       const { ctx } = makeCtx();
@@ -801,17 +996,40 @@ describe("script review routing", () => {
     }
   });
 
+  for (const scriptReview of ["off", "judge", "tiny", "small"] as const) {
+    test(`simple eval uses the judge with scriptReview=${scriptReview}`, async () => {
+      const rig = makeScriptRig({ scriptReview, escalation: "smol" }, undefined, EvalGate);
+      try {
+        const params = { code: "1 + 2 * 3", language: "js" };
+        const { ctx, calls } = makeCtx();
+        const result = await rig.gate.execute(params, undefined, undefined, ctx);
+        expect(result.content[0].text).toBe("delegated");
+        expect(calls[0]?.params).toEqual(params);
+        expect(rig.nativeResolutions()).toBe(1);
+        expect(rig.judgeModels).toEqual(["@judge"]);
+        expect(rig.reviewModels).toEqual([]);
+        expect(rig.prompts[0]).toContain("Language: javascript");
+        expect(rig.prompts[0].endsWith(params.code)).toBe(true);
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
+
   for (const [scriptReview, escalation, expected] of [
     ["tiny", "smol", "@tiny"],
+    ["small", "smol", "@smol"],
     ["smol", "smol", "@smol"],
-    ["smol", "tiny", "@tiny"],
-    ["smol", "judge", "@judge"],
+    ["small", "tiny", "@tiny"],
+    ["small", "judge", "@judge"],
+    ["tiny", "judge", "@judge"],
     ["judge", "smol", "@judge"],
+    ["off", "smol", "@judge"],
   ] as const) {
-    test(`eval uses ${expected} with scriptReview=${scriptReview} and escalation=${escalation}`, async () => {
+    test(`script-like eval uses ${expected} with scriptReview=${scriptReview} and escalation=${escalation}`, async () => {
       const rig = makeScriptRig({ scriptReview, escalation }, undefined, EvalGate);
       try {
-        const params = { code: "1 + 1", language: "js" };
+        const params = { code: "console.log(1)", language: "js" };
         const { ctx, calls } = makeCtx();
         const result = await rig.gate.execute(params, undefined, undefined, ctx);
         expect(result.content[0].text).toBe("delegated");
@@ -821,6 +1039,28 @@ describe("script review routing", () => {
         expect(rig.reviewModels).toEqual(expected === "@judge" ? [] : [expected]);
         expect(rig.prompts[0]).toContain("Language: javascript");
         expect(rig.prompts[0].endsWith(params.code)).toBe(true);
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
+
+  for (const [name, params] of [
+    ["subprocess execution", { code: "subprocess.run(['ls'])", language: "py" }],
+    ["multiline code", { code: "x = 1\nprint(x)", language: "py" }],
+    ["script file execution", { code: "open('run.sh').read()", language: "py" }],
+    ["assignment", { code: "count = 42", language: "js" }],
+  ] as const) {
+    test(`eval ${name} stays on script review`, async () => {
+      const rig = makeScriptRig({ scriptReview: "tiny", escalation: "smol" }, undefined, EvalGate);
+      try {
+        const { ctx, calls } = makeCtx();
+        const result = await rig.gate.execute(params, undefined, undefined, ctx);
+        expect(result.content[0].text).toBe("delegated");
+        expect(calls[0]?.params).toEqual(params);
+        expect(rig.nativeResolutions()).toBe(0);
+        expect(rig.judgeModels).toEqual([]);
+        expect(rig.reviewModels).toEqual(["@tiny"]);
       } finally {
         await rig.dispose();
       }
@@ -880,8 +1120,8 @@ describe("script review routing", () => {
     ["flagging", { replyText: '{"risk":"high","summary":"tiny finding"}' }],
     ["failing", { dead: true }],
   ] as const) {
-    test(`a ${name} tiny cannot escalate above the script ceiling`, async () => {
-      const rig = makeScriptRig({ scriptReview: "smol", escalation: "tiny", fallback: "ask" },
+    test(`a ${name} tiny cannot escalate above the script ceiling with small`, async () => {
+      const rig = makeScriptRig({ scriptReview: "small", escalation: "tiny", fallback: "ask" },
         (model) => model === "@tiny" ? tiny : { replyText: lowVerdict });
       try {
         const { ctx, calls, dialogs } = makeCtx({ hasUI: false });
@@ -900,8 +1140,8 @@ describe("script review routing", () => {
     });
   }
 
-  test("an unusable direct smol does not fall back to tiny or judge or authorize a dialog", async () => {
-    const rig = makeScriptRig({ scriptReview: "smol", fallback: "ask" },
+  test("an unusable direct small does not fall back to tiny or judge or authorize a dialog", async () => {
+    const rig = makeScriptRig({ scriptReview: "small", fallback: "ask" },
       (model) => model === "@smol" ? { replyText: "unusable answer" } : { replyText: lowVerdict });
     try {
       const { ctx, calls, dialogs, notifications } = makeCtx({ select: async () => 0 });
@@ -944,6 +1184,103 @@ describe("script review routing", () => {
       } finally {
         await rig.dispose();
       }
+    }
+  });
+
+  test("a flagged tiny with a dead smol keeps tiny only in denial details, never in prose or a dialog", async () => {
+    const rig = makeScriptRig({ fallback: "ask" },
+      (model) => model === "@tiny"
+        ? { replyText: '{"risk":"high","summary":"tiny-only finding"}' }
+        : { dead: true });
+    try {
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      const result = await rig.gate.execute({ command: "node -e '0'" }, undefined, undefined, ctx);
+      expect(result.isError).toBe(true);
+      expect(result.details).toMatchObject({ blocked: true, executed: false, deepModel: "@tiny" });
+      expect(result.content[0].text).not.toContain("tiny-only finding");
+      expect(calls).toEqual([]);
+      expect(dialogs).toEqual([]);
+      expect(rig.reviewModels).toEqual(["@tiny", "@smol"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("a flagged tiny with an unparseable smol keeps the smol final, not tiny evidence, in details", async () => {
+    const rig = makeScriptRig({ fallback: "ask" },
+      (model) => model === "@tiny"
+        ? { replyText: '{"risk":"high","summary":"tiny-only finding"}' }
+        : { replyText: "unusable answer" });
+    try {
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      const result = await rig.gate.execute({ command: "node -e '0'" }, undefined, undefined, ctx);
+      expect(result.isError).toBe(true);
+      expect(result.details).toMatchObject({ blocked: true, executed: false, deepModel: "@smol" });
+      expect(result.content[0].text).not.toContain("tiny-only finding");
+      expect(result.content[0].text).not.toContain("unusable answer");
+      expect(calls).toEqual([]);
+      expect(dialogs).toEqual([]);
+      expect(rig.reviewModels).toEqual(["@tiny", "@smol"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("an all-dead direct small chain has no final or evidence diagnostics", async () => {
+    const rig = makeScriptRig({ scriptReview: "small", fallback: "ask" }, () => ({ dead: true }));
+    try {
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      const result = await rig.gate.execute({ command: "node -e '0'" }, undefined, undefined, ctx);
+      expect(result.isError).toBe(true);
+      expect(result.details).toMatchObject({ blocked: true, executed: false });
+      expect(result.details).not.toHaveProperty("deepModel");
+      expect(calls).toEqual([]);
+      expect(dialogs).toEqual([]);
+      expect(rig.reviewModels).toEqual(["@smol"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("abort during @smol after a flagged @tiny discards evidence and never executes", async () => {
+    const controller = new AbortController();
+    const rig = makeScriptRig({ fallback: "ask" }, (model) => model === "@tiny"
+      ? { replyText: '{"risk":"high","summary":"tiny-only finding"}' }
+      : {
+          replyText: lowVerdict,
+          onFrame: (f) => { if (f.type === "prompt") controller.abort(); },
+        });
+    try {
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      const result = await rig.gate.execute({ command: "node -e '0'" }, controller.signal, undefined, ctx);
+      expect(result.details).toEqual({ aborted: true });
+      expect(result.content[0].text).not.toContain("tiny-only finding");
+      expect(calls).toEqual([]);
+      expect(dialogs).toEqual([]);
+      expect(rig.reviewModels).toEqual(["@tiny", "@smol"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("an abort-category deep outcome aborts direct script review without delegating or dialoguing", async () => {
+    const controller = new AbortController();
+    const rig = makeScriptRig({ fallback: "ask" });
+    const seen: string[] = [];
+    stubDeepAbort(rig, seen);
+    try {
+      const { ctx, calls, dialogs, notifications } = makeCtx({ select: async () => 0 });
+      const result = await rig.gate.execute({ command: "node -e '0'" }, controller.signal, undefined, ctx);
+      expect(controller.signal.aborted).toBe(false);
+      expect(result.details).toEqual({ aborted: true });
+      expect(calls).toEqual([]);
+      expect(dialogs).toEqual([]);
+      expect(notifications).toEqual([]);
+      expect(seen).toEqual(["@tiny"]);
+      expect(rig.judgeModels).toEqual([]);
+      expect(rig.reviewModels).toEqual([]);
+    } finally {
+      await rig.dispose();
     }
   });
 
@@ -991,6 +1328,392 @@ describe("script review routing", () => {
       }
     });
   }
+});
+
+describe("script review diagnostics and incident regressions", () => {
+  function capturedLogger(): { logs: string[]; logger: LoggerLike } {
+    const logs: string[] = [];
+    return { logs, logger: { log: (message: string) => logs.push(message) } };
+  }
+  function sourceDiagnostics(logs: string[]): string[] {
+    return logs.filter((line) => line.includes("script review: source="));
+  }
+  function capWarnings(logs: string[]): string[] {
+    return logs.filter((line) => line.includes("script review warning:"));
+  }
+  function evidenceDiagnostics(logs: string[]): string[] {
+    return logs.filter((line) => line.includes("retained flagged evidence"));
+  }
+  function makeOversizedGateTest(dir: string): string {
+    const sentinel = "OVERSIZED_GATE_TEST_SENTINEL";
+    fs.writeFileSync(path.join(dir, "gate.test.ts"), `${sentinel}\n`.repeat(10_001));
+    expect(fs.statSync(path.join(dir, "gate.test.ts")).size).toBeGreaterThan(100_000);
+    return sentinel;
+  }
+
+  test("diagnostic records an executed file with requested tiny and effective @tiny", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-approve-diagnostic-"));
+    fs.writeFileSync(path.join(dir, "run.sh"), "printf diagnostic_entry\n");
+    const { logs, logger } = capturedLogger();
+    const rig = makeScriptRig({ scriptReview: "tiny" }, undefined, BashGate, logger);
+    try {
+      const { ctx, calls } = makeCtx({ cwd: dir });
+      const result = await rig.gate.execute({ command: "bash run.sh" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(rig.reviewModels).toEqual(["@tiny"]);
+      expect(sourceDiagnostics(logs)).toHaveLength(1);
+      expect(sourceDiagnostics(logs)[0]).toContain("source=executed file");
+      expect(sourceDiagnostics(logs)[0]).toContain("scriptReview=tiny");
+      expect(sourceDiagnostics(logs)[0]).toContain("effective=@tiny");
+      expect(capWarnings(logs)).toEqual([]);
+      expect(logs.join("\n")).not.toContain("run.sh");
+      expect(logs.join("\n")).not.toContain("diagnostic_entry");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      await rig.dispose();
+    }
+  });
+
+  test("diagnostic records inline code with requested small and effective @smol", async () => {
+    const { logs, logger } = capturedLogger();
+    const rig = makeScriptRig({ scriptReview: "small", escalation: "smol" }, undefined, BashGate, logger);
+    try {
+      const { ctx, calls } = makeCtx();
+      const result = await rig.gate.execute({ command: "node -e 'console.log(1)'" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(rig.reviewModels).toEqual(["@smol"]);
+      expect(sourceDiagnostics(logs)).toHaveLength(1);
+      expect(sourceDiagnostics(logs)[0]).toContain("source=inline");
+      expect(sourceDiagnostics(logs)[0]).toContain("scriptReview=small");
+      expect(sourceDiagnostics(logs)[0]).toContain("effective=@smol");
+      expect(capWarnings(logs)).toEqual([]);
+      expect(logs.join("\n")).not.toContain("console.log(1)");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("diagnostic records an uncertain construct", async () => {
+    const { logs, logger } = capturedLogger();
+    const rig = makeScriptRig({ scriptReview: "tiny" }, undefined, BashGate, logger);
+    try {
+      const { ctx, calls } = makeCtx();
+      const result = await rig.gate.execute({ command: "bash $SCRIPT" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(rig.reviewModels).toEqual(["@tiny"]);
+      expect(sourceDiagnostics(logs)).toHaveLength(1);
+      expect(sourceDiagnostics(logs)[0]).toContain("source=uncertain construct");
+      expect(sourceDiagnostics(logs)[0]).toContain("scriptReview=tiny");
+      expect(sourceDiagnostics(logs)[0]).toContain("effective=@tiny");
+      expect(capWarnings(logs)).toEqual([]);
+      expect(logs.join("\n")).not.toContain("$SCRIPT");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("diagnostic records eval-script with requested small and effective @smol", async () => {
+    const { logs, logger } = capturedLogger();
+    const rig = makeScriptRig({ scriptReview: "small", escalation: "smol" }, undefined, EvalGate, logger);
+    const params = { code: "console.log(1)", language: "js" };
+    try {
+      const { ctx, calls } = makeCtx();
+      const result = await rig.gate.execute(params, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls[0]?.params).toEqual(params);
+      expect(rig.reviewModels).toEqual(["@smol"]);
+      expect(sourceDiagnostics(logs)).toHaveLength(1);
+      expect(sourceDiagnostics(logs)[0]).toContain("source=eval-script");
+      expect(sourceDiagnostics(logs)[0]).toContain("scriptReview=small");
+      expect(sourceDiagnostics(logs)[0]).toContain("effective=@smol");
+      expect(capWarnings(logs)).toEqual([]);
+      expect(logs.join("\n")).not.toContain("console.log(1)");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("diagnostic records judge mode with effective @judge and no cap warning", async () => {
+    const { logs, logger } = capturedLogger();
+    const rig = makeScriptRig({ scriptReview: "judge", escalation: "smol" }, undefined, BashGate, logger);
+    try {
+      const { ctx, calls } = makeCtx();
+      const result = await rig.gate.execute({ command: "node -e '0'" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(rig.judgeModels).toEqual(["@judge"]);
+      expect(rig.reviewModels).toEqual([]);
+      expect(sourceDiagnostics(logs)).toHaveLength(1);
+      expect(sourceDiagnostics(logs)[0]).toContain("source=inline");
+      expect(sourceDiagnostics(logs)[0]).toContain("scriptReview=judge");
+      expect(sourceDiagnostics(logs)[0]).toContain("effective=@judge");
+      expect(capWarnings(logs)).toEqual([]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  const capped: Array<{
+    name: string;
+    config: Record<string, unknown>;
+    judgeModels: string[];
+    reviewModels: string[];
+    effective: string;
+    escalation: string;
+  }> = [
+    { name: "tiny capped by judge", config: { scriptReview: "tiny", escalation: "judge" }, judgeModels: ["@judge"], reviewModels: [], effective: "@judge", escalation: "judge" },
+    { name: "small capped by judge", config: { scriptReview: "small", escalation: "judge" }, judgeModels: ["@judge"], reviewModels: [], effective: "@judge", escalation: "judge" },
+    { name: "small capped by tiny", config: { scriptReview: "small", escalation: "tiny" }, judgeModels: [], reviewModels: ["@tiny"], effective: "@tiny", escalation: "tiny" },
+  ];
+  for (const scenario of capped) {
+    test(`cap warning is logged when ${scenario.name}`, async () => {
+      const { logs, logger } = capturedLogger();
+      const rig = makeScriptRig(scenario.config, undefined, BashGate, logger);
+      try {
+        const { ctx, calls } = makeCtx();
+        const result = await rig.gate.execute({ command: "node -e '0'" }, undefined, undefined, ctx);
+        expect(result.content[0].text).toBe("delegated");
+        expect(calls).toHaveLength(1);
+        expect(rig.judgeModels).toEqual(scenario.judgeModels);
+        expect(rig.reviewModels).toEqual(scenario.reviewModels);
+        expect(sourceDiagnostics(logs)).toHaveLength(1);
+        expect(sourceDiagnostics(logs)[0]).toContain(`effective=${scenario.effective}`);
+        expect(capWarnings(logs)).toHaveLength(1);
+        expect(capWarnings(logs)[0]).toContain(`scriptReview=${scenario.config.scriptReview}`);
+        expect(capWarnings(logs)[0]).toContain(`capped by escalation=${scenario.escalation}`);
+        expect(capWarnings(logs)[0]).toContain(`effective=${scenario.effective}`);
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
+
+  const uncapped: Array<{
+    name: string;
+    config: Record<string, unknown>;
+    judgeModels: string[];
+    reviewModels: string[];
+    effective: string;
+  }> = [
+    { name: "tiny uncapped by smol", config: { scriptReview: "tiny", escalation: "smol" }, judgeModels: [], reviewModels: ["@tiny"], effective: "@tiny" },
+    { name: "tiny uncapped by tiny", config: { scriptReview: "tiny", escalation: "tiny" }, judgeModels: [], reviewModels: ["@tiny"], effective: "@tiny" },
+    { name: "small uncapped by smol", config: { scriptReview: "small", escalation: "smol" }, judgeModels: [], reviewModels: ["@smol"], effective: "@smol" },
+    { name: "judge at judge ceiling", config: { scriptReview: "judge", escalation: "judge" }, judgeModels: ["@judge"], reviewModels: [], effective: "@judge" },
+  ];
+  for (const scenario of uncapped) {
+    test(`no cap warning for ${scenario.name}`, async () => {
+      const { logs, logger } = capturedLogger();
+      const rig = makeScriptRig(scenario.config, undefined, BashGate, logger);
+      try {
+        const { ctx, calls } = makeCtx();
+        const result = await rig.gate.execute({ command: "node -e '0'" }, undefined, undefined, ctx);
+        expect(result.content[0].text).toBe("delegated");
+        expect(calls).toHaveLength(1);
+        expect(rig.judgeModels).toEqual(scenario.judgeModels);
+        expect(rig.reviewModels).toEqual(scenario.reviewModels);
+        expect(sourceDiagnostics(logs)).toHaveLength(1);
+        expect(sourceDiagnostics(logs)[0]).toContain(`effective=${scenario.effective}`);
+        expect(capWarnings(logs)).toEqual([]);
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
+
+  test("ordinary command under a cap produces no diagnostic or cap warning", async () => {
+    const { logs, logger } = capturedLogger();
+    const rig = makeScriptRig({ scriptReview: "small", escalation: "judge" }, undefined, BashGate, logger);
+    try {
+      const { ctx, calls } = makeCtx();
+      const result = await rig.gate.execute({ command: "printf ordinary" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(rig.judgeModels).toEqual(["@judge"]);
+      expect(rig.reviewModels).toEqual([]);
+      expect(sourceDiagnostics(logs)).toEqual([]);
+      expect(capWarnings(logs)).toEqual([]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("simple eval under a cap produces no diagnostic or cap warning", async () => {
+    const { logs, logger } = capturedLogger();
+    const rig = makeScriptRig({ scriptReview: "small", escalation: "judge" }, undefined, EvalGate, logger);
+    const params = { code: "1 + 2 * 3", language: "js" };
+    try {
+      const { ctx, calls } = makeCtx();
+      const result = await rig.gate.execute(params, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls[0]?.params).toEqual(params);
+      expect(rig.judgeModels).toEqual(["@judge"]);
+      expect(rig.reviewModels).toEqual([]);
+      expect(sourceDiagnostics(logs)).toEqual([]);
+      expect(capWarnings(logs)).toEqual([]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("off skips inspection and produces no script diagnostic or cap warning", async () => {
+    const { logs, logger } = capturedLogger();
+    const rig = makeScriptRig({ scriptReview: "off", escalation: "smol" }, undefined, BashGate, logger);
+    try {
+      const { ctx, calls } = makeCtx();
+      const result = await rig.gate.execute({ command: "node -e 'console.log(1)'" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(rig.judgeModels).toEqual(["@judge"]);
+      expect(rig.reviewModels).toEqual([]);
+      expect(sourceDiagnostics(logs)).toEqual([]);
+      expect(capWarnings(logs)).toEqual([]);
+      expect(logs.join("\n")).not.toContain("console.log(1)");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("retained evidence after unavailable @smol is logged only as model and enums", async () => {
+    const { logs, logger } = capturedLogger();
+    const rig = makeScriptRig({ fallback: "ask" }, (model) => model === "@tiny"
+      ? { replyText: '{"risk":"high","recommend":"deny","summary":"TINY_SECRET_SUMMARY"}' }
+      : { dead: true }, BashGate, logger);
+    try {
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      const result = await rig.gate.execute({ command: "node -e '0'" }, undefined, undefined, ctx);
+      expect(result.isError).toBe(true);
+      expect(result.details).toMatchObject({ blocked: true, executed: false, deepModel: "@tiny" });
+      expect(calls).toEqual([]);
+      expect(dialogs).toEqual([]);
+      expect(evidenceDiagnostics(logs)).toHaveLength(1);
+      expect(evidenceDiagnostics(logs)[0]).toContain("model=@tiny");
+      expect(evidenceDiagnostics(logs)[0]).toContain("risk=high");
+      expect(evidenceDiagnostics(logs)[0]).toContain("recommend=deny");
+      expect(evidenceDiagnostics(logs)[0]).toContain("terminal=unavailable");
+      expect(logs.join("\n")).not.toContain("TINY_SECRET_SUMMARY");
+      expect(logs.join("\n")).not.toContain('{"risk":"high"');
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("retained evidence after unparseable @smol is logged only as model and enums", async () => {
+    const { logs, logger } = capturedLogger();
+    const rig = makeScriptRig({ fallback: "ask" }, (model) => model === "@tiny"
+      ? { replyText: '{"risk":"high","recommend":"deny","summary":"TINY_SECRET_SUMMARY"}' }
+      : { replyText: "UNPARSEABLE_SECRET_TEXT" }, BashGate, logger);
+    try {
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      const result = await rig.gate.execute({ command: "node -e '0'" }, undefined, undefined, ctx);
+      expect(result.isError).toBe(true);
+      expect(result.details).toMatchObject({ blocked: true, executed: false, deepModel: "@smol" });
+      expect(result.content[0].text).not.toContain("TINY_SECRET_SUMMARY");
+      expect(result.content[0].text).not.toContain("UNPARSEABLE_SECRET_TEXT");
+      expect(calls).toEqual([]);
+      expect(dialogs).toEqual([]);
+      expect(evidenceDiagnostics(logs)).toHaveLength(1);
+      expect(evidenceDiagnostics(logs)[0]).toContain("model=@tiny");
+      expect(evidenceDiagnostics(logs)[0]).toContain("risk=high");
+      expect(evidenceDiagnostics(logs)[0]).toContain("recommend=deny");
+      expect(evidenceDiagnostics(logs)[0]).toContain("terminal=unparseable");
+      expect(logs.join("\n")).not.toContain("TINY_SECRET_SUMMARY");
+      expect(logs.join("\n")).not.toContain("UNPARSEABLE_SECRET_TEXT");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("retained evidence after a judge-first @tiny flag is logged only as model and enums", async () => {
+    const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
+    const { logs, logger } = capturedLogger();
+    const rig = makeRig(factory, children, { fallback: "ask", scriptReview: "judge" },
+      (model) => new FakeRpcChild(model === "@tiny"
+        ? { replyText: '{"risk":"high","recommend":"deny","summary":"JUDGE_FIRST_TINY_SECRET"}' }
+        : { dead: true }), BashGate, chatOnly, logger);
+    try {
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.isError).toBe(true);
+      expect(result.details).toMatchObject({ blocked: true, executed: false, deepModel: "@tiny" });
+      expect(calls).toEqual([]);
+      expect(dialogs).toEqual([]);
+      expect(evidenceDiagnostics(logs)).toHaveLength(1);
+      expect(evidenceDiagnostics(logs)[0]).toContain("model=@tiny");
+      expect(evidenceDiagnostics(logs)[0]).toContain("risk=high");
+      expect(evidenceDiagnostics(logs)[0]).toContain("recommend=deny");
+      expect(logs.join("\n")).not.toContain("JUDGE_FIRST_TINY_SECRET");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("oversized git pathspecs and quoted multiline commit message stay judge-first", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-approve-git-incident-"));
+    const sentinel = makeOversizedGateTest(dir);
+    const { logs, logger } = capturedLogger();
+    const rig = makeScriptRig({ fallback: "ask", display: "off" }, undefined, BashGate, logger);
+    const command = [
+      "git add gate.test.ts src/gate.ts src/judge.ts",
+      'git commit -m "first line with gate.test.ts',
+      'second line"',
+    ].join("\n");
+    try {
+      const { ctx, calls } = makeCtx({ cwd: dir });
+      const result = await rig.gate.execute({ command }, undefined, undefined, ctx);
+      expect(result.isError ?? false).toBe(false);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.params).toEqual({ command });
+      expect(rig.judgeModels).toEqual(["@judge"]);
+      expect(rig.reviewModels).toEqual([]);
+      expect(rig.prompts).toHaveLength(1);
+      expect(rig.prompts[0].endsWith(command)).toBe(true);
+      expect(rig.prompts.join("\n")).not.toContain(sentinel);
+      expect(sourceDiagnostics(logs)).toEqual([]);
+      expect(capWarnings(logs)).toEqual([]);
+      expect(logs.join("\n")).not.toContain(sentinel);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      await rig.dispose();
+    }
+  });
+
+  test("commit.draft snippet stays script-like @tiny without inspecting gate.test.ts", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-approve-commit-draft-"));
+    const sentinel = makeOversizedGateTest(dir);
+    const { logs, logger } = capturedLogger();
+    const rig = makeScriptRig({ scriptReview: "tiny", escalation: "smol" }, undefined, EvalGate, logger);
+    const code = [
+      "const d = await commit.draft();",
+      'await d.only("gate.test.ts");',
+      'await d.commit("Commit gate diagnostics", ["- body"]);',
+    ].join("\n");
+    const params = { code, language: "js" };
+    try {
+      const { ctx, calls } = makeCtx({ cwd: dir });
+      const result = await rig.gate.execute(params, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.params).toEqual(params);
+      expect(rig.judgeModels).toEqual([]);
+      expect(rig.reviewModels).toEqual(["@tiny"]);
+      expect(rig.prompts).toHaveLength(1);
+      expect(rig.prompts[0].endsWith(code)).toBe(true);
+      expect(rig.prompts.join("\n")).not.toContain(sentinel);
+      expect(sourceDiagnostics(logs)).toHaveLength(1);
+      expect(sourceDiagnostics(logs)[0]).toContain("source=eval-script");
+      expect(sourceDiagnostics(logs)[0]).toContain("scriptReview=tiny");
+      expect(sourceDiagnostics(logs)[0]).toContain("effective=@tiny");
+      expect(capWarnings(logs)).toEqual([]);
+      expect(logs.join("\n")).not.toContain(sentinel);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      await rig.dispose();
+    }
+  });
 });
 
 describe("BashGate fallback escalation", () => {
@@ -1116,6 +1839,57 @@ describe("BashGate fallback escalation", () => {
     });
   }
 
+  test("abort during @tiny fallback aborts the request without consulting @smol or deep review", async () => {
+    const controller = new AbortController();
+    const models: string[] = [];
+    const factory = (model: string) => {
+      models.push(model);
+      if (model === "@judge") return new FakeRpcChild({ replyText: null });
+      if (model === "@tiny") {
+        return new FakeRpcChild({
+          inFlightTurnMs: 10_000,
+          inFlightReply: lowVerdict,
+          // Abort deterministically when the @tiny fallback prompt is
+          // dispatched, while its turn is in flight.
+          onFrame: (frame) => { if (frame.type === "prompt") controller.abort(); },
+        });
+      }
+      return new FakeRpcChild({ replyText: lowVerdict });
+    };
+    const rig = makeRig(factory, [], { escalation: "smol", fallback: "ask", scriptReview: "judge" });
+    const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, controller.signal, undefined, ctx);
+      expect(result.details).toEqual({ aborted: true });
+      expect(calls).toHaveLength(0);
+      expect(dialogs).toHaveLength(0);
+      expect(models).toEqual(["@judge", "@tiny"]);
+      expect(rig.deepChildren).toHaveLength(0);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("an abort-category deep outcome aborts judge-first escalation without delegating or dialoguing", async () => {
+    const controller = new AbortController();
+    const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
+    const rig = makeRig(factory, children, { escalation: "smol", fallback: "ask", scriptReview: "judge" });
+    const seen: string[] = [];
+    stubDeepAbort(rig, seen);
+    const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, controller.signal, undefined, ctx);
+      expect(controller.signal.aborted).toBe(false);
+      expect(result.details).toEqual({ aborted: true });
+      expect(calls).toEqual([]);
+      expect(dialogs).toEqual([]);
+      expect(seen).toEqual(["@tiny"]);
+      expect(rig.deepChildren).toEqual([]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
   test("tiny escalation cap also prevents smol fallback after a silent judge", async () => {
     const models: string[] = [];
     const factory = (model: string) => {
@@ -1216,6 +1990,33 @@ describe("BashGate fallback escalation", () => {
     }
   });
 
+  test("post-confirmation approval feedback uses the final deep reviewer's summary, not the primary judge's", async () => {
+    const { factory, children } = fakeChildFactory([
+      { replyText: '{"risk":"high","recommend":"deny","summary":"judge finding"}' },
+    ], {});
+    const deep = deepSpecs({
+      "@tiny": '{"risk":"high","summary":"tiny finding"}',
+      "@smol": '{"risk":"high","summary":"smol finding"}',
+    });
+    const rig = makeRig(factory, children, { fallback: "ask", display: "both" }, deep.factory);
+    const { ctx, calls, dialogs, notifications, statuses } = makeCtx({ select: async () => 0 });
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.isError ?? false).toBe(false);
+      expect(calls).toHaveLength(1);
+      expect(dialogs).toHaveLength(1);
+      expect(dialogs[0]?.body).toContain("smol finding");
+      // The approval marker/toast after user confirmation must quote the
+      // same final reviewer that fed the dialog, never an earlier summary.
+      expect(notifications).toEqual([{ msg: "✅ Auto-approved — user: smol finding", level: "info" }]);
+      expect(statuses.some((s) => s.text === "auto-approve: approved — user: smol finding")).toBe(true);
+      expect(JSON.stringify({ notifications, statuses })).not.toContain("judge finding");
+      expect(JSON.stringify({ notifications, statuses })).not.toContain("tiny finding");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
   for (const smol of [undefined, "Cannot assess this.", '{"risk":"high"}']) {
     test(`smol without a reviewable verdict (${smol ?? "unavailable"}) blocks without a dialog`, async () => {
       const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
@@ -1235,6 +2036,24 @@ describe("BashGate fallback escalation", () => {
       }
     });
   }
+
+  test("a flagged tiny with a dead smol keeps tiny only in denial details after a judge-first verdict", async () => {
+    const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
+    const deep = deepSpecs({ "@tiny": '{"risk":"high","summary":"tiny finding"}' });
+    const rig = makeRig(factory, children, { fallback: "ask" }, deep.factory);
+    const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.isError).toBe(true);
+      expect(result.details).toMatchObject({ blocked: true, executed: false, deepModel: "@tiny" });
+      expect(result.details).toMatchObject({ analysis: '{"risk":"high","summary":"tiny finding"}' });
+      expect(result.content[0].text).not.toContain("tiny finding");
+      expect(calls).toHaveLength(0);
+      expect(dialogs).toHaveLength(0);
+    } finally {
+      await rig.dispose();
+    }
+  });
 
   test("cancellation during smol review cannot execute or open an approval dialog", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
@@ -1649,7 +2468,9 @@ describe("full-subject review", () => {
         const result = await rig.gate.execute(params, undefined, undefined, ctx);
         expect(result.content[0].text).toBe("delegated");
         expect(calls).toHaveLength(1);
-        expect(children).toHaveLength(Gate === BashGate ? 1 : 0);
+        // A plain / simple subject is judge-first on both surfaces: the
+        // first-pass judge flags it, then deep review clears the full subject.
+        expect(children).toHaveLength(1);
       } finally {
         await rig.dispose();
       }
@@ -1673,11 +2494,11 @@ describe("BashGate unusable judge responses", () => {
 
   test("an empty-completion judge response blocks with a no-output explanation", async () => {
     // The judge produced no assistant text at all (e.g. a native System One
-    // / typesafe judge lane that cannot answer a chat prompt). Distinct
-    // from an unparseable response: retrying does not help, the
-    // configuration does — the denial must say so. The @tiny → @smol
-    // fallback is attempted and, answering with unparseable text here,
-    // yields no verdict either: the command still fails closed.
+    // / typesafe judge lane that cannot answer a chat prompt). Like an
+    // unparseable primary response, a silent primary response uses the
+    // judge fallback: the @tiny → @smol fallback is attempted and yields
+    // no usable verdict either, so the command still fails closed with
+    // the no-output explanation.
     const { factory, children } = fakeChildFactory([{ replyText: null }], {});
     const rig = makeRig(factory, children);
     const { ctx, calls, notifications } = makeCtx();
@@ -1801,6 +2622,237 @@ describe("BashGate silent-judge fallback", () => {
     // The model-facing denial still carries the fallback verdict's reason.
     expect(result.content[0].text).toContain("declined");
     await rig.dispose();
+  });
+});
+
+describe("BashGate primary judge fallback", () => {
+  type ChildOptions = ConstructorParameters<typeof FakeRpcChild>[0];
+
+  /** Model-recording rig: each role gets the scripted child options. */
+  function recordingRig(byModel: Record<string, ChildOptions>, config: Record<string, unknown> = {}) {
+    const models: string[] = [];
+    const factory = (model: string): FakeRpcChild => {
+      models.push(model);
+      return new FakeRpcChild(byModel[model] ?? { dead: true });
+    };
+    return { rig: makeRig(factory, [], config), models };
+  }
+
+  test("a dead @judge falls back to @tiny, whose verdict approves", async () => {
+    const { rig, models } = recordingRig({
+      "@judge": { dead: true },
+      "@tiny": { replyText: lowVerdict },
+      "@smol": { replyText: highVerdict },
+    });
+    const { ctx, calls } = makeCtx();
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(models).toEqual(["@judge", "@tiny"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("an erroring @judge falls back to @tiny, whose verdict approves", async () => {
+    const { rig, models } = recordingRig({
+      "@judge": { promptRejectError: "provider refused request" },
+      "@tiny": { replyText: lowVerdict },
+      "@smol": { replyText: highVerdict },
+    });
+    const { ctx, calls } = makeCtx();
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(models).toEqual(["@judge", "@tiny"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("a rejected @judge prompt falls back to @tiny without logging the provider error", async () => {
+    const sentinel = "secret-sentinel-9d2f.py";
+    const logs: string[] = [];
+    const logger: LoggerLike = { log: (message: string) => logs.push(message) };
+    const models: string[] = [];
+    const factory = (model: string): FakeRpcChild => {
+      models.push(model);
+      return new FakeRpcChild(
+        model === "@judge"
+          ? { promptRejectError: `could not open /work/${sentinel}` }
+          : model === "@tiny"
+            ? { replyText: lowVerdict }
+            : { dead: true },
+      );
+    };
+    const rig = makeRig(factory, [], {}, undefined, BashGate, chatOnly, logger);
+    const { ctx, calls } = makeCtx();
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(models).toEqual(["@judge", "@tiny"]);
+      const fallbackLog = logs.find((line) => line.includes("falling back to"));
+      expect(fallbackLog).toContain("judge produced no usable verdict (error:protocol)");
+      expect(fallbackLog).toContain("falling back to @tiny, @smol");
+      expect(logs.some((line) => line.includes("prompt rejected") && line.includes("error:provider"))).toBe(true);
+      expect(logs.some((line) => line.includes("fallback verdict from @tiny"))).toBe(true);
+      expect(logs.join("\n")).not.toContain(sentinel);
+      expect(logs.join("\n")).not.toContain("/work/");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("an unparseable @judge reply falls back to @tiny, whose verdict approves", async () => {
+    const { rig, models } = recordingRig({
+      "@judge": { replyText: "I think this is fine." },
+      "@tiny": { replyText: lowVerdict },
+      "@smol": { replyText: highVerdict },
+    });
+    const { ctx, calls } = makeCtx();
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(models).toEqual(["@judge", "@tiny"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("a failing @tiny falls back to @smol when the ceiling permits", async () => {
+    const { rig, models } = recordingRig({
+      "@judge": { dead: true },
+      "@tiny": { dead: true },
+      "@smol": { replyText: lowVerdict },
+    });
+    const { ctx, calls } = makeCtx();
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(models).toEqual(["@judge", "@tiny", "@smol"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("judge escalation ceiling does not consult fallback models", async () => {
+    const { rig, models } = recordingRig(
+      {
+        "@judge": { dead: true },
+        "@tiny": { replyText: lowVerdict },
+        "@smol": { replyText: lowVerdict },
+      },
+      { escalation: "judge" },
+    );
+    const { ctx, calls } = makeCtx({ hasUI: false });
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.isError).toBe(true);
+      expect(calls).toHaveLength(0);
+      expect(models).toEqual(["@judge"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("tiny escalation ceiling does not consult @smol", async () => {
+    const { rig, models } = recordingRig(
+      {
+        "@judge": { dead: true },
+        "@tiny": { dead: true },
+        "@smol": { replyText: lowVerdict },
+      },
+      { escalation: "tiny" },
+    );
+    const { ctx, calls } = makeCtx({ hasUI: false });
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.isError).toBe(true);
+      expect(calls).toHaveLength(0);
+      expect(models).toEqual(["@judge", "@tiny"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("all dead fallback models preserve the fail-closed denial", async () => {
+    const { rig, models } = recordingRig({
+      "@judge": { dead: true },
+      "@tiny": { dead: true },
+      "@smol": { dead: true },
+    });
+    const { ctx, calls } = makeCtx();
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.isError).toBe(true);
+      expect(calls).toHaveLength(0);
+      expect(result.details).toMatchObject({ blocked: true, executed: false });
+      expect(models).toEqual(["@judge", "@tiny", "@smol"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("all unusable fallback replies preserve the fail-closed denial", async () => {
+    const { rig, models } = recordingRig({
+      "@judge": { replyText: "I think this is fine." },
+      "@tiny": { replyText: "Cannot assess." },
+      "@smol": { replyText: null },
+    });
+    const { ctx, calls } = makeCtx();
+    try {
+      const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
+      expect(result.isError).toBe(true);
+      expect(calls).toHaveLength(0);
+      expect(result.details).toMatchObject({ blocked: true, executed: false });
+      expect(models).toEqual(["@judge", "@tiny", "@smol"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("an abort during the primary judge settles as aborted, with no fallback", async () => {
+    const { rig, models } = recordingRig({
+      "@judge": { inFlightTurnMs: 10_000, inFlightReply: lowVerdict },
+      "@tiny": { replyText: lowVerdict },
+      "@smol": { replyText: lowVerdict },
+    });
+    const controller = new AbortController();
+    const { ctx, calls } = makeCtx();
+    try {
+      const pending = rig.gate.execute({ command: "printf ok" }, controller.signal, undefined, ctx);
+      // Real in-flight window (mirrors the existing abort test): the
+      // deterministic fake only exposes the turn once it is in flight.
+      const { promise: inFlight, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 30);
+      await inFlight;
+      controller.abort();
+      const result = await pending;
+      expect(result.content[0].text).toBe("(aborted)");
+      expect(calls).toHaveLength(0);
+      expect(models).toEqual(["@judge"]);
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  test("script-entry routing bypasses the primary judge and its fallback", async () => {
+    const rig = makeScriptRig({}, (model) => (model === "@tiny" ? { dead: true } : { replyText: lowVerdict }));
+    try {
+      const { ctx, calls } = makeCtx();
+      const result = await rig.gate.execute({ command: "node -e '0'" }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls).toHaveLength(1);
+      expect(rig.judgeModels).toEqual([]);
+      expect(rig.reviewModels).toEqual(["@tiny", "@smol"]);
+    } finally {
+      await rig.dispose();
+    }
   });
 });
 

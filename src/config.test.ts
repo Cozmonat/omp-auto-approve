@@ -17,6 +17,7 @@ import {
   getConfigDir,
   HOST_SETTING_KEYS,
   readHostPluginSettings,
+  SCRIPT_REVIEW_VALUES,
 } from "./config";
 
 /** Temp HOME with an .omp/agent dir; returns { home, agent, cwd, cleanup }. */
@@ -69,12 +70,13 @@ describe("file parsing", () => {
     });
   }
 
-  test("scriptReview file values load and malformed values use tiny", () => {
+  test("scriptReview file values load, legacy smol normalizes to small, and malformed values use tiny", () => {
     const env = isolatedHome();
     try {
       for (const [input, expected] of [
-        ["judge", "judge"], ["tiny", "tiny"], ["smol", "smol"],
-        ["invalid", "tiny"], [null, "tiny"], [undefined, "tiny"],
+        ["off", "off"], ["judge", "judge"], ["tiny", "tiny"], ["small", "small"],
+        ["smol", "small"],
+        ["invalid", "tiny"], ["SMOL", "tiny"], [123, "tiny"], [null, "tiny"], [undefined, "tiny"],
       ] as const) {
         fs.writeFileSync(path.join(env.agent, "auto-approve.json"), JSON.stringify({ scriptReview: input }));
         expect(new ConfigStore(undefined, env.agent, env.home, env.cwd).config.scriptReview).toBe(expected);
@@ -230,6 +232,33 @@ describe("host plugin settings", () => {
     }
   });
 
+  test("scriptReview host settings: every public value wins, legacy smol normalizes, malformed falls back", () => {
+    const env = isolatedHome();
+    try {
+      fs.writeFileSync(path.join(env.agent, "auto-approve.json"), JSON.stringify({ scriptReview: "tiny" }));
+      const pluginsDir = path.join(env.home, ".omp", "plugins");
+      fs.mkdirSync(pluginsDir, { recursive: true });
+      const hostFile = path.join(pluginsDir, "omp-plugins.lock.json");
+      for (const [hostValue, expected] of [
+        ["off", "off"], ["judge", "judge"], ["tiny", "tiny"], ["small", "small"],
+        ["smol", "small"], ["invalid", "tiny"], [null, "tiny"], [123, "tiny"],
+      ] as const) {
+        fs.writeFileSync(hostFile, JSON.stringify({ settings: { "auto-approve": { scriptReview: hostValue } } }));
+        expect(new ConfigStore(undefined, env.agent, env.home, env.cwd).config.scriptReview).toBe(expected);
+      }
+      // A project override uses the same normalization as the user lockfile.
+      const projectDir = path.join(env.cwd, ".omp");
+      fs.mkdirSync(projectDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(projectDir, "plugin-overrides.json"),
+        JSON.stringify({ settings: { "auto-approve": { scriptReview: "smol" } } }),
+      );
+      expect(new ConfigStore(undefined, env.agent, env.home, env.cwd).config.scriptReview).toBe("small");
+    } finally {
+      env.cleanup();
+    }
+  });
+
   test("scriptReview host settings win over the file without replacing explicit budgets", () => {
     const env = isolatedHome();
     try {
@@ -242,7 +271,7 @@ describe("host plugin settings", () => {
       const hostFile = path.join(pluginsDir, "omp-plugins.lock.json");
       fs.writeFileSync(hostFile, JSON.stringify({ settings: { "auto-approve": { scriptReview: "smol" } } }));
       const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
-      expect(store.config.scriptReview).toBe("smol");
+      expect(store.config.scriptReview).toBe("small");
       expect(store.config.scriptMaxChars).toBe(0);
       store.update({ scriptReview: "tiny" });
       store.persist();
@@ -509,7 +538,8 @@ describe("package.json settings schema parity", () => {
     expect(settings.blockRisk?.values).toEqual(["medium", "high"]);
     expect(settings.fallback?.values).toEqual(["ask", "block"]);
     expect(settings.escalation?.values).toEqual(["judge", "tiny", "smol"]);
-    expect(settings.scriptReview?.values).toEqual(["judge", "tiny", "smol"]);
+    expect(settings.scriptReview?.values).toEqual(["off", "judge", "tiny", "small"]);
+    expect(settings.scriptReview?.values).toEqual([...SCRIPT_REVIEW_VALUES]);
     expect(settings.scriptReview?.type).toBe("enum");
     expect(settings.enabled?.type).toBe("boolean");
   });

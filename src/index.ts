@@ -112,9 +112,10 @@ export function createAutoApproveCompletionProvider(
   ];
 
   const scriptCompletions: readonly AutocompleteItem[] = [
+    { value: "script off", label: "off", description: t.format("cmdScriptOffDescription") },
     { value: "script judge", label: "judge", description: t.format("cmdScriptJudgeDescription") },
     { value: "script tiny", label: "tiny", description: t.format("cmdScriptTinyDescription") },
-    { value: "script smol", label: "smol", description: t.format("cmdScriptSmolDescription") },
+    { value: "script small", label: "small", description: t.format("cmdScriptSmallDescription") },
   ];
 
   return (argumentPrefix: string): AutocompleteItem[] | null => {

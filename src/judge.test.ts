@@ -23,10 +23,11 @@ import {
   outcomeFromPrompt,
   parseJudgeVerdict,
   runDeepAnalysis,
+  runJudgeFallback,
   writeJudgeOverlay,
   type JudgeInvokerOptions,
 } from "./judge";
-import type { LoggerLike } from "./types";
+import type { JudgeOutcome, LoggerLike } from "./types";
 
 const quietLogger: LoggerLike = { log: () => {} };
 
@@ -464,23 +465,41 @@ describe("deep analysis", () => {
 
   test("runDeepAnalysis parses a JSON verdict so the caller can auto-approve a cleared command", async () => {
     const reply = '{"risk":"low","recommend":"allow","summary":"reads a file"}';
-    const factory = () => new FakeRpcChild({ replyText: reply });
+    const seen: string[] = [];
+    const factory = (model: string) => {
+      seen.push(model);
+      return new FakeRpcChild({ replyText: reply });
+    };
     const invoker = makeInvoker(factory);
     const out = await runDeepAnalysis(invoker, "cat foo", { timeoutMs: 5000, blockRisk: "high", escalation: "smol" }, quietLogger);
     expect(out).toEqual({
-      text: reply,
-      model: "@tiny",
-      verdict: { risk: "low", recommend: "allow", summary: "reads a file" },
+      final: {
+        text: reply,
+        model: "@tiny",
+        verdict: { risk: "low", recommend: "allow", summary: "reads a file" },
+      },
+      evidence: null,
     });
+    // An allow stops immediately: @smol is never consulted.
+    expect(seen).toEqual(["@tiny"]);
     await invoker.dispose();
   });
 
   test("runDeepAnalysis falls back to @smol when @tiny is unavailable", async () => {
-    const factory = (model: string) =>
-      model === "@tiny" ? new FakeRpcChild({ dead: true }) : new FakeRpcChild({ replyText: "smol says: risky" });
+    const seen: string[] = [];
+    const factory = (model: string) => {
+      seen.push(model);
+      return model === "@tiny" ? new FakeRpcChild({ dead: true }) : new FakeRpcChild({ replyText: "smol says: risky" });
+    };
     const invoker = makeInvoker(factory);
     const out = await runDeepAnalysis(invoker, "rm -rf /tmp/x", { timeoutMs: 5000, blockRisk: "high", escalation: "smol" }, quietLogger);
-    expect(out).toEqual({ text: "smol says: risky", model: "@smol", verdict: null });
+    // The terminal @smol reply is unparseable, so it stays in final with
+    // verdict: null (fail closed); no earlier flagged verdict exists.
+    expect(out).toEqual({
+      final: { text: "smol says: risky", model: "@smol", verdict: null },
+      evidence: null,
+    });
+    expect(seen).toEqual(["@tiny", "@smol"]);
     await invoker.dispose();
   });
 
@@ -488,7 +507,242 @@ describe("deep analysis", () => {
     const factory = () => new FakeRpcChild({ dead: true });
     const invoker = makeInvoker(factory);
     const out = await runDeepAnalysis(invoker, "rm -rf /tmp/x", { timeoutMs: 5000, blockRisk: "high", escalation: "smol" }, quietLogger);
-    expect(out).toBeNull();
+    expect(out).toEqual({ final: null, evidence: null });
+    await invoker.dispose();
+  });
+
+  test("runDeepAnalysis retains a flagged @tiny verdict as evidence when @smol is dead", async () => {
+    const tinyReply = '{"risk":"high","recommend":"deny","summary":"destructive"}';
+    const factory = (model: string) =>
+      model === "@tiny" ? new FakeRpcChild({ replyText: tinyReply }) : new FakeRpcChild({ dead: true });
+    const invoker = makeInvoker(factory);
+    const out = await runDeepAnalysis(invoker, "rm -rf /tmp/x", { timeoutMs: 5000, blockRisk: "high", escalation: "smol" }, quietLogger);
+    // No terminal assessment exists, so final is null and the caller must
+    // fail closed; the flagged @tiny verdict is denial evidence only and
+    // must never authorize approval or a confirmation dialog.
+    expect(out).toEqual({
+      final: null,
+      evidence: {
+        text: tinyReply,
+        model: "@tiny",
+        verdict: { risk: "high", recommend: "deny", summary: "destructive" },
+      },
+    });
+    await invoker.dispose();
+  });
+
+  test("runDeepAnalysis retains a flagged @tiny verdict as evidence when @smol is unparseable", async () => {
+    const tinyReply = '{"risk":"high","recommend":"deny","summary":"destructive"}';
+    const smolReply = "smol prose, no verdict";
+    const factory = (model: string) =>
+      model === "@tiny" ? new FakeRpcChild({ replyText: tinyReply }) : new FakeRpcChild({ replyText: smolReply });
+    const invoker = makeInvoker(factory);
+    const out = await runDeepAnalysis(invoker, "rm -rf /tmp/x", { timeoutMs: 5000, blockRisk: "high", escalation: "smol" }, quietLogger);
+    // The terminal @smol assessment stays in final with verdict: null;
+    // the earlier flagged verdict is retained as evidence only.
+    expect(out).toEqual({
+      final: { text: smolReply, model: "@smol", verdict: null },
+      evidence: {
+        text: tinyReply,
+        model: "@tiny",
+        verdict: { risk: "high", recommend: "deny", summary: "destructive" },
+      },
+    });
+    await invoker.dispose();
+  });
+
+  test("runDeepAnalysis falls through to @smol when @tiny is unavailable", async () => {
+    const smolReply = '{"risk":"low","recommend":"allow","summary":"cleared"}';
+    const seen: string[] = [];
+    const factory = (model: string) => {
+      seen.push(model);
+      return model === "@tiny" ? new FakeRpcChild({ dead: true }) : new FakeRpcChild({ replyText: smolReply });
+    };
+    const invoker = makeInvoker(factory);
+    const out = await runDeepAnalysis(invoker, "cat foo", { timeoutMs: 5000, blockRisk: "high", escalation: "smol" }, quietLogger);
+    expect(out).toEqual({
+      final: {
+        text: smolReply,
+        model: "@smol",
+        verdict: { risk: "low", recommend: "allow", summary: "cleared" },
+      },
+      evidence: null,
+    });
+    expect(seen).toEqual(["@tiny", "@smol"]);
+    await invoker.dispose();
+  });
+
+  test("runDeepAnalysis uses the terminal @smol verdict, not the earlier flagged @tiny verdict", async () => {
+    const tinyReply = '{"risk":"high","recommend":"deny","summary":"tiny says destructive"}';
+    const smolReply = '{"risk":"high","recommend":"deny","summary":"smol says destructive"}';
+    const factory = (model: string) =>
+      model === "@tiny" ? new FakeRpcChild({ replyText: tinyReply }) : new FakeRpcChild({ replyText: smolReply });
+    const invoker = makeInvoker(factory);
+    const out = await runDeepAnalysis(invoker, "rm -rf /tmp/x", { timeoutMs: 5000, blockRisk: "high", escalation: "smol" }, quietLogger);
+    // Confirmation and block decisions must come from the terminal tier;
+    // the earlier flagged verdict is superseded by a usable terminal one.
+    expect(out).toEqual({
+      final: {
+        text: smolReply,
+        model: "@smol",
+        verdict: { risk: "high", recommend: "deny", summary: "smol says destructive" },
+      },
+      evidence: null,
+    });
+    await invoker.dispose();
+  });
+
+  test("runDeepAnalysis returns both null on abort during @smol and discards earlier flagged evidence", async () => {
+    const tinyReply = '{"risk":"high","recommend":"deny","summary":"destructive"}';
+    const controller = new AbortController();
+    const seen: string[] = [];
+    const factory = (model: string) => {
+      seen.push(model);
+      return model === "@tiny"
+        ? new FakeRpcChild({ replyText: tinyReply })
+        : new FakeRpcChild({
+          inFlightTurnMs: 10_000,
+          inFlightReply: '{"risk":"low","recommend":"allow","summary":"cleared"}',
+          // Abort deterministically when the @smol prompt is dispatched,
+          // while its turn is in flight (after @tiny flagged) — no wall
+          // clock wait for a guessed "in flight" moment.
+          onFrame: (frame) => {
+            if (frame.type === "prompt") controller.abort();
+          },
+        });
+    };
+    const invoker = makeInvoker(factory);
+    const out = await runDeepAnalysis(
+      invoker, "rm -rf /tmp/x",
+      { timeoutMs: 5000, blockRisk: "high", escalation: "smol", signal: controller.signal },
+      quietLogger,
+    );
+    // The aborted chain feeds neither approval/confirmation nor denial
+    // diagnostics: even the earlier flagged @tiny verdict is discarded.
+    // The abort outcome is surfaced explicitly so the caller can
+    // distinguish it from an unavailable review.
+    expect(out).toEqual({
+      final: null,
+      evidence: null,
+      abort: { kind: "error", reason: "aborted by signal", category: "abort" },
+    });
+    expect(seen).toEqual(["@tiny", "@smol"]);
+    await invoker.dispose();
+  });
+
+  test("runDeepAnalysis exposes an abort-category outcome while the signal is un-aborted and stops", async () => {
+    // The invoked model reports an abort even though the signal flag is
+    // still observable as un-aborted: the category alone must surface
+    // as `abort` and stop the chain before a later model can clear it.
+    const seen: string[] = [];
+    const stub = {
+      promptWithOutcome: async (model: string) => {
+        seen.push(model);
+        return model === "@tiny"
+          ? { kind: "error", reason: "aborted by signal", category: "abort" as const }
+          : { kind: "text", text: '{"risk":"low","recommend":"allow","summary":"cleared"}' };
+      },
+    } as unknown as JudgeInvoker;
+    const controller = new AbortController();
+    const out = await runDeepAnalysis(
+      stub, "cat foo",
+      { timeoutMs: 5000, blockRisk: "high", escalation: "smol", signal: controller.signal },
+      quietLogger,
+    );
+    expect(out).toEqual({
+      final: null,
+      evidence: null,
+      abort: { kind: "error", reason: "aborted by signal", category: "abort" },
+    });
+    expect(seen).toEqual(["@tiny"]);
+    expect(controller.signal.aborted).toBe(false);
+  });
+
+  test("runDeepAnalysis discards earlier flagged evidence on an abort-category outcome from a later tier", async () => {
+    const seen: string[] = [];
+    const stub = {
+      promptWithOutcome: async (model: string) => {
+        seen.push(model);
+        return model === "@tiny"
+          ? { kind: "text", text: '{"risk":"high","recommend":"deny","summary":"destructive"}' }
+          : { kind: "error", reason: "aborted by signal", category: "abort" as const };
+      },
+    } as unknown as JudgeInvoker;
+    const controller = new AbortController();
+    const out = await runDeepAnalysis(
+      stub, "rm -rf /tmp/x",
+      { timeoutMs: 5000, blockRisk: "high", escalation: "smol", signal: controller.signal },
+      quietLogger,
+    );
+    expect(out).toEqual({
+      final: null,
+      evidence: null,
+      abort: { kind: "error", reason: "aborted by signal", category: "abort" },
+    });
+    expect(seen).toEqual(["@tiny", "@smol"]);
+    expect(controller.signal.aborted).toBe(false);
+  });
+
+describe("runJudgeFallback", () => {
+  test("stops immediately on an abort-category outcome without trying later models", async () => {
+    // The invoked model reports an abort even though the signal flag is
+    // still observable as un-aborted: the category alone must stop the
+    // chain locally, before any later model can clear the subject.
+    const seen: string[] = [];
+    const stub = {
+      assess: async (model: string): Promise<JudgeOutcome> => {
+        seen.push(model);
+        return model === "@tiny"
+          ? { kind: "error", reason: "aborted by signal", category: "abort" }
+          : { kind: "verdict", verdict: { risk: "low", recommend: "allow" } };
+      },
+    } as unknown as JudgeInvoker;
+    const controller = new AbortController();
+    const result = await runJudgeFallback(
+      stub, "cat foo",
+      { timeoutMs: 5000, escalation: "smol", signal: controller.signal },
+      quietLogger,
+    );
+    expect(result).toEqual({
+      aborted: true,
+      outcome: { kind: "error", reason: "aborted by signal", category: "abort" },
+    });
+    expect(seen).toEqual(["@tiny"]);
+    expect(controller.signal.aborted).toBe(false);
+  });
+
+  test("falls through to the next model on a non-abort error", async () => {
+    const seen: string[] = [];
+    const stub = {
+      assess: async (model: string): Promise<JudgeOutcome> => {
+        seen.push(model);
+        return model === "@tiny"
+          ? { kind: "error", reason: "timed out", category: "timeout" }
+          : { kind: "verdict", verdict: { risk: "low", recommend: "allow" } };
+      },
+    } as unknown as JudgeInvoker;
+    const result = await runJudgeFallback(stub, "cat foo", { timeoutMs: 5000, escalation: "smol" }, quietLogger);
+    expect(result).toEqual({ model: "@smol", verdict: { risk: "low", recommend: "allow" } });
+    expect(seen).toEqual(["@tiny", "@smol"]);
+  });
+});
+
+  test("runDeepAnalysis returns both null for a pre-aborted signal without consulting any tier", async () => {
+    const seen: string[] = [];
+    const factory = (model: string) => {
+      seen.push(model);
+      return new FakeRpcChild({ replyText: '{"risk":"low","recommend":"allow"}' });
+    };
+    const invoker = makeInvoker(factory);
+    const controller = new AbortController();
+    controller.abort();
+    const out = await runDeepAnalysis(
+      invoker, "cat foo",
+      { timeoutMs: 5000, blockRisk: "high", escalation: "smol", signal: controller.signal },
+      quietLogger,
+    );
+    expect(out).toEqual({ final: null, evidence: null });
+    expect(seen).toEqual([]);
     await invoker.dispose();
   });
 });

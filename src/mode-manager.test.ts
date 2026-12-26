@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { ConfigStore } from "./config";
-import { ModeManager } from "./mode-manager";
+import { ModeManager, SCRIPT_REVIEW_VALUES } from "./mode-manager";
 
 describe("ModeManager", () => {
   let tmp: string;
@@ -73,7 +73,8 @@ describe("ModeManager", () => {
   });
 
   test("script review switches validate and persist only the selected key through reloads", () => {
-    for (const level of ["judge", "tiny", "smol"] as const) {
+    expect([...SCRIPT_REVIEW_VALUES]).toEqual(["off", "judge", "tiny", "small"]);
+    for (const level of ["off", "judge", "tiny", "small"] as const) {
       manager.setScriptReview(level);
       expect(manager.getScriptReview()).toBe(level);
       expect(JSON.parse(fs.readFileSync(store.configPath, "utf-8"))).toEqual({ scriptReview: level });
@@ -81,17 +82,24 @@ describe("ModeManager", () => {
       expect(reloaded.getScriptReview()).toBe(level);
     }
     expect(() => manager.setScriptReview("unlimited")).toThrow();
-    expect(JSON.parse(fs.readFileSync(store.configPath, "utf-8"))).toEqual({ scriptReview: "smol" });
+    expect(JSON.parse(fs.readFileSync(store.configPath, "utf-8"))).toEqual({ scriptReview: "small" });
+  });
+
+  test("legacy smol is not a public script review value and is rejected without touching state or disk", () => {
+    expect(() => manager.setScriptReview("smol")).toThrow();
+    expect(() => manager.setScriptReview("SMALL")).toThrow();
+    expect(manager.getScriptReview()).toBe("tiny");
+    expect(fs.existsSync(store.configPath)).toBe(false);
   });
 
   test("script review persistence preserves an explicit script budget", () => {
     fs.mkdirSync(path.join(tmp, "agent"), { recursive: true });
     fs.writeFileSync(store.configPath, JSON.stringify({ scriptMaxChars: 0 }));
     const reloaded = new ModeManager(new ConfigStore(undefined, path.join(tmp, "agent"), tmp, tmp));
-    reloaded.setScriptReview("smol");
+    reloaded.setScriptReview("small");
     expect(JSON.parse(fs.readFileSync(store.configPath, "utf-8"))).toEqual({
       scriptMaxChars: 0,
-      scriptReview: "smol",
+      scriptReview: "small",
     });
   });
 

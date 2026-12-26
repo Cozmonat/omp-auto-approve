@@ -1015,7 +1015,7 @@ export class JudgeInvoker {
             this.settle({ kind: "empty", reason: "resolved locally (agentInvoked=false)" });
           } else if (frame.success !== true) {
             const reason = redactForLog(String(frame.error ?? "prompt rejected"));
-            this.logger.log(`judge: prompt rejected: ${reason}`);
+            this.logger.log("judge: prompt rejected (error:provider)");
             this.settle({ kind: "error", reason, category: "provider" });
           } else {
             pending.promptAccepted = true;
@@ -1163,6 +1163,28 @@ export interface DeepAnalysis {
   verdict: JudgeVerdict | null;
 }
 
+/** Result of a deep-analysis chain. `final` is the terminal assessment and
+ *  the only one that may control allow/block decisions and confirmation;
+ *  `evidence` is the last earlier flagged (parseable, non-clearing) verdict
+ *  retained only when no usable-verdict terminal assessment exists — a
+ *  later tier was unavailable, or the terminal reply was unparseable.
+ * Evidence is for denial diagnostics only and must never authorize
+ * approval, confirmation, or execution. Both are null when no candidate
+ * answers or the chain is aborted. When a model reports an abort-category
+ * outcome, `abort` carries that outcome explicitly so the caller can
+ * distinguish an abort from an unavailable review. */
+export interface DeepAnalysisResult {
+  /** Terminal assessment, including a terminal reply with `verdict: null`
+   *  when unparseable; null when no terminal assessment exists. */
+  final: DeepAnalysis | null;
+  /** Last earlier flagged verdict for denial diagnostics only. */
+  evidence: DeepAnalysis | null;
+  /** Abort-category outcome from an invoked model, when the chain
+   *  stopped on one. Present only for that case; the caller must return
+   *  the request as aborted instead of deciding on `final`/`evidence`. */
+  abort?: JudgeAbortOutcome;
+}
+
 /** Independently review the same full subject and context up to the selected
  *  ceiling, stopping early when a tier clears it. Only the final permitted
  *  tier's assessment may authorize a dialog; missing output fails closed.
@@ -1182,11 +1204,12 @@ export async function runDeepAnalysis(
     subject?: SubjectInfo;
   },
   logger?: LoggerLike,
-): Promise<DeepAnalysis | null> {
+): Promise<DeepAnalysisResult> {
   const models = ESCALATION_MODELS[opts.escalation];
-  if (models.length === 0 || opts.signal?.aborted) return null;
+  if (models.length === 0 || opts.signal?.aborted) return { final: null, evidence: null };
   const start = opts.scriptEntry === "smol" && opts.escalation === "smol" ? models.length - 1 : 0;
   const prompt = buildDeepPrompt(command, opts.cwd, opts.context, opts.script, opts.subject, opts.scriptEntry ? "script" : "escalation");
+  let evidence: DeepAnalysis | null = null;
   for (let i = start; i < models.length; i++) {
     const model = models[i];
     let outcome: PromptOutcome | null;
@@ -1196,14 +1219,37 @@ export async function runDeepAnalysis(
       logger?.log(`deep: ${model} threw unexpectedly`);
       outcome = null;
     }
-    if (opts.signal?.aborted || (outcome?.kind === "error" && outcome.category === "abort")) return null;
+    if (outcome?.kind === "error" && outcome.category === "abort") {
+      // An abort-category outcome discards everything, including earlier
+      // flagged evidence, and is surfaced explicitly: the aborted chain
+      // feeds neither decisions nor diagnostics.
+      return {
+        final: null,
+        evidence: null,
+        abort: { kind: "error", reason: outcome.reason, category: "abort" },
+      };
+    }
+    if (opts.signal?.aborted) {
+      return { final: null, evidence: null };
+    }
     if (outcome && outcome.kind === "text" && outcome.text.trim()) {
       const text = outcome.text.trim();
       const verdict = parseJudgeVerdict(text);
+      const assessment: DeepAnalysis = { text, model, verdict };
       const decision = decide(verdict, opts.blockRisk);
-      if (decision.verdict === "allow" || i === models.length - 1) {
-        return { text, model, verdict };
+      if (decision.verdict === "allow") {
+        return { final: assessment, evidence: null };
       }
+      if (i === models.length - 1) {
+        // Terminal assessment. A usable verdict supersedes earlier flagged
+        // evidence; an unparseable terminal reply keeps that evidence for
+        // denial diagnostics while `final` fails closed on verdict: null.
+        return { final: assessment, evidence: verdict === null ? evidence : null };
+      }
+      // Earlier flagged tier: retain only a parseable verdict as evidence,
+      // then escalate. An unparseable earlier reply carries no verdict to
+      // retain.
+      if (verdict !== null) evidence = assessment;
       logger?.log(`deep: ${model} did not clear the subject (${decision.reason}); escalating`);
       continue;
     }
@@ -1211,9 +1257,11 @@ export async function runDeepAnalysis(
       `deep: ${model} unavailable (${outcome ? (outcome.kind === "error" ? `error:${outcome.category}` : outcome.kind) : "null"})`,
     );
   }
-  return null;
+  // No terminal assessment: every tier was unavailable (or no text).
+  // Retain the last earlier flagged verdict as evidence only.
+  return { final: null, evidence };
 }
-/** One usable silent-judge fallback result. */
+/** One usable judge-fallback result. */
 export interface JudgeFallback {
   /** The model that produced the verdict (@tiny or its @smol successor). */
   model: string;
@@ -1221,21 +1269,40 @@ export interface JudgeFallback {
   verdict: JudgeVerdict;
 }
 
-/** Fallback verdict pass for a silent judge: the primary judge produced no
- *  output at all (e.g. the `judge` role resolved to a native System One /
- *  typesafe model that cannot answer a chat prompt). Re-runs the judge's
- *  own prompt and JSON verdict contract on the permitted review tiers;
- *  the first candidate that yields a parseable verdict wins.
- *  Returns null when no candidate does — the caller keeps the silent
- *  outcome and fails closed. `opts.script` carries the referenced-script
+/** A judge outcome classified as an abort. */
+export type JudgeAbortOutcome = { kind: "error"; reason: string; category: "abort" };
+
+/** An abort-category fallback outcome. The chain stops immediately and the
+ *  caller must propagate `outcome` as the assessment's abort, replacing
+ *  whatever unusable primary outcome triggered the fallback — even when
+ *  the request signal is not yet observable as aborted. */
+export interface JudgeFallbackAbort {
+  aborted: true;
+  outcome: JudgeAbortOutcome;
+}
+
+/** Result of a judge-fallback pass: a usable verdict, an abort outcome to
+ *  propagate, or null when no candidate produced a usable verdict and no
+ *  abort occurred. */
+export type JudgeFallbackResult = JudgeFallback | JudgeFallbackAbort | null;
+
+/** Fallback verdict pass after a primary review with no usable verdict
+ *  (e.g. unavailable, errored, timed out, empty, or unparseable — not
+ *  only a silent judge). Re-runs the judge's own prompt and JSON verdict
+ *  contract on the permitted review tiers; the first candidate that
+ *  yields a parseable verdict wins. Returns null when no candidate does
+ *  — the caller keeps the original unusable outcome and fails closed.
+ *  `opts.script` carries the referenced-script
  *  contents section, built once by the caller and reused by every
- *  candidate model. */
+ *  candidate model. An abort-category outcome stops the chain and is
+ *  returned as a `JudgeFallbackAbort`, so the caller propagates the abort
+ *  instead of retaining the primary outcome that triggered the fallback. */
 export async function runJudgeFallback(
   invoker: JudgeInvoker,
   command: string,
   opts: { cwd?: string; context?: string; script?: string; timeoutMs: number; escalation: EscalationLevel; signal?: AbortSignal; subject?: SubjectInfo },
   logger?: LoggerLike,
-): Promise<JudgeFallback | null> {
+): Promise<JudgeFallbackResult> {
   const models = ESCALATION_MODELS[opts.escalation];
   if (models.length === 0) return null;
   const prompt = buildJudgePrompt(command, opts.cwd, opts.context, opts.script, opts.subject);
@@ -1244,9 +1311,12 @@ export async function runJudgeFallback(
     let outcome: JudgeOutcome;
     try {
       outcome = await invoker.assess(model, prompt, { timeoutMs: opts.timeoutMs, signal: opts.signal });
-    } catch (e) {
-      logger?.log(`fallback: ${model} threw: ${e instanceof Error ? e.message : String(e)}`);
+    } catch {
+      logger?.log(`fallback: ${model} threw unexpectedly`);
       continue;
+    }
+    if (outcome.kind === "error" && outcome.category === "abort") {
+      return { aborted: true, outcome: { kind: "error", reason: outcome.reason, category: "abort" } };
     }
     if (outcome.kind === "verdict") {
       return { model, verdict: outcome.verdict };

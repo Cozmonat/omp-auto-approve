@@ -74,9 +74,10 @@ interface Dictionary {
   escalationStatus: string;
   escalationSwitched: string;
   cmdScriptDescription: string;
+  cmdScriptOffDescription: string;
   cmdScriptJudgeDescription: string;
   cmdScriptTinyDescription: string;
-  cmdScriptSmolDescription: string;
+  cmdScriptSmallDescription: string;
   scriptStatus: string;
   scriptSwitched: string;
   displayStatus: string;
@@ -92,7 +93,7 @@ const EN: Dictionary = {
   help: [
     "auto-approve — judge-model auto-approval for bash and eval",
     "",
-    "usage: /auto-approve [on|off|status|display <off|marker|toast|both>|risk <medium|high>|fallback <ask|block>|escalation <judge|tiny|smol>|script <judge|tiny|smol>]",
+    "usage: /auto-approve [on|off|status|display <off|marker|toast|both>|risk <medium|high>|fallback <ask|block>|escalation <judge|tiny|smol>|script <off|judge|tiny|small>]",
     "",
     "  (no argument)         toggle enabled and show current settings",
     "  on | off              enable / disable (persisted)",
@@ -105,9 +106,9 @@ const EN: Dictionary = {
     "  escalation            show the highest permitted review tier",
     "  escalation <judge|tiny|smol>  set the review ceiling (persisted)",
     "  script                show script entry mode",
-    "  script <judge|tiny|smol>  set script entry mode (persisted)",
+    "  script <off|judge|tiny|small>  set script entry mode (persisted)",
   ].join("\n"),
-  cmdDescription: "Auto-approve operations; configure display, risk, fallback, escalation <judge|tiny|smol>, script <judge|tiny|smol>",
+  cmdDescription: "Auto-approve operations; configure display, risk, fallback, escalation <judge|tiny|smol>, script <off|judge|tiny|small>",
   statusEnabled: "auto-approve: ON (display {0}, blocks risk {1} and above, fallback {2}, judge {3}, escalation {4}, script entry {5})",
   statusJudgeNative: "native System One",
   statusJudgeChat: "@judge chat",
@@ -169,10 +170,11 @@ const EN: Dictionary = {
   cmdEscalationSmolDescription: "escalate up to smol",
   escalationStatus: "escalation ceiling: {0}",
   escalationSwitched: "escalation ceiling set to {0}.",
-  cmdScriptDescription: "set script entry mode (judge|tiny|smol); escalation caps it",
+  cmdScriptDescription: "set script entry mode (off|judge|tiny|small); escalation caps it",
+  cmdScriptOffDescription: "no script analysis; ordinary judge-first review",
   cmdScriptJudgeDescription: "judge-first for detected scripts",
   cmdScriptTinyDescription: "start detected scripts at tiny (default)",
-  cmdScriptSmolDescription: "start detected scripts directly at smol",
+  cmdScriptSmallDescription: "start detected scripts at small (@smol)",
   scriptStatus: "script entry mode: {0}",
   scriptSwitched: "script entry mode set to {0}.",
   displayStatus: "display mode: {0}",
@@ -188,7 +190,7 @@ const ZH: Dictionary = {
   help: [
     "auto-approve — 使用裁判模型自动审批 bash 命令与 eval 代码",
     "",
-    "用法: /auto-approve [on|off|status|display <off|marker|toast|both>|risk <medium|high>|fallback <ask|block>|escalation <judge|tiny|smol>|script <judge|tiny|smol>]",
+    "用法: /auto-approve [on|off|status|display <off|marker|toast|both>|risk <medium|high>|fallback <ask|block>|escalation <judge|tiny|smol>|script <off|judge|tiny|small>]",
     "",
     "  (不带参数)           切换启用状态并显示当前配置",
     "  on | off             启用 / 停用(会持久化)",
@@ -201,9 +203,9 @@ const ZH: Dictionary = {
     "  escalation           显示允许的最高复核层级",
     "  escalation <judge|tiny|smol>  设置复核上限(会持久化)",
     "  script                显示脚本入口模式",
-    "  script <judge|tiny|smol>  设置脚本入口模式(会持久化)",
+    "  script <off|judge|tiny|small>  设置脚本入口模式(会持久化)",
   ].join("\n"),
-  cmdDescription: "自动审批操作；配置 display、risk、fallback、escalation <judge|tiny|smol>、script <judge|tiny|smol>",
+  cmdDescription: "自动审批操作；配置 display、risk、fallback、escalation <judge|tiny|smol>、script <off|judge|tiny|small>",
   statusEnabled: "auto-approve: 已启用(展示 {0},拦截风险 {1} 及以上,fallback {2},裁判 {3},复核上限 {4},脚本入口 {5})",
   statusJudgeNative: "原生 System One",
   statusJudgeChat: "@judge 聊天",
@@ -265,10 +267,11 @@ const ZH: Dictionary = {
   cmdEscalationSmolDescription: "最多升级至 smol",
   escalationStatus: "复核上限: {0}",
   escalationSwitched: "复核上限已设为 {0}。",
-  cmdScriptDescription: "设置脚本入口模式 (judge|tiny|smol);受 escalation 上限约束",
+  cmdScriptDescription: "设置脚本入口模式 (off|judge|tiny|small);受 escalation 上限约束",
+  cmdScriptOffDescription: "不进行脚本分析,使用普通的裁判优先审查",
   cmdScriptJudgeDescription: "检测到的脚本使用裁判优先流程",
   cmdScriptTinyDescription: "检测到的脚本从 tiny 开始(默认)",
-  cmdScriptSmolDescription: "检测到的脚本直接从 smol 开始",
+  cmdScriptSmallDescription: "检测到的脚本从 small 开始(@smol)",
   scriptStatus: "脚本入口模式: {0}",
   scriptSwitched: "脚本入口模式已设为 {0}。",
   displayStatus: "展示方式: {0}",

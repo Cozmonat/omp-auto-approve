@@ -6,14 +6,15 @@
  * value, apply it in memory immediately, and persist only the changed key.
  */
 
-import type { BlockRisk, ConfigStore, DisplayMode, EscalationLevel, FallbackMode } from "./config";
+import type { BlockRisk, ConfigStore, DisplayMode, EscalationLevel, FallbackMode, ScriptReviewMode } from "./config";
+import { SCRIPT_REVIEW_VALUES } from "./config";
+
+export { SCRIPT_REVIEW_VALUES };
 
 export const DISPLAY_VALUES: readonly DisplayMode[] = ["off", "marker", "toast", "both"];
 export const BLOCK_RISK_VALUES: readonly BlockRisk[] = ["medium", "high"];
 export const FALLBACK_VALUES: readonly FallbackMode[] = ["ask", "block"];
 export const ESCALATION_VALUES: readonly EscalationLevel[] = ["judge", "tiny", "smol"];
-/** Script review uses the same model tiers as the general escalation ceiling. */
-export const SCRIPT_REVIEW_VALUES: readonly EscalationLevel[] = ESCALATION_VALUES;
 
 export class ModeManager {
   constructor(private readonly configStore: ConfigStore) {}
@@ -51,7 +52,7 @@ export class ModeManager {
     this.configStore.persist();
   }
 
-  getScriptReview(): EscalationLevel {
+  getScriptReview(): ScriptReviewMode {
     return this.configStore.config.scriptReview;
   }
 
@@ -59,7 +60,7 @@ export class ModeManager {
     if (!(SCRIPT_REVIEW_VALUES as readonly string[]).includes(value)) {
       throw new Error(`invalid script review value: ${value} (expected ${SCRIPT_REVIEW_VALUES.join("|")})`);
     }
-    this.configStore.update({ scriptReview: value as EscalationLevel });
+    this.configStore.update({ scriptReview: value as ScriptReviewMode });
     this.configStore.persist();
   }
 

@@ -51,6 +51,46 @@ describe("locale parity", () => {
     }
   });
 
+  test("script review help lists the public values and keeps escalation values unchanged", () => {
+    const en = createI18n("en");
+    expect(en.format("help")).toContain("script <off|judge|tiny|small>");
+    expect(en.format("help")).toContain("escalation <judge|tiny|smol>");
+    expect(en.format("cmdDescription")).toContain("script <off|judge|tiny|small>");
+    expect(en.format("cmdDescription")).toContain("escalation <judge|tiny|smol>");
+    expect(en.format("cmdScriptDescription")).toBe(
+      "set script entry mode (off|judge|tiny|small); escalation caps it",
+    );
+    const zh = createI18n("zh");
+    expect(zh.format("help")).toContain("script <off|judge|tiny|small>");
+    expect(zh.format("help")).toContain("escalation <judge|tiny|smol>");
+    expect(zh.format("cmdDescription")).toContain("script <off|judge|tiny|small>");
+    expect(zh.format("cmdDescription")).toContain("escalation <judge|tiny|smol>");
+    expect(zh.format("cmdScriptDescription")).toBe(
+      "设置脚本入口模式 (off|judge|tiny|small);受 escalation 上限约束",
+    );
+  });
+
+  test("script review completion descriptions cover off and small and drop smol", () => {
+    const en = createI18n("en");
+    expect(en.format("cmdScriptOffDescription")).toBe("no script analysis; ordinary judge-first review");
+    expect(en.format("cmdScriptSmallDescription")).toBe("start detected scripts at small (@smol)");
+    expect(en.format("cmdScriptSmolDescription")).toBe("cmdScriptSmolDescription");
+    const zh = createI18n("zh");
+    expect(zh.format("cmdScriptOffDescription")).toBe("不进行脚本分析,使用普通的裁判优先审查");
+    expect(zh.format("cmdScriptSmallDescription")).toBe("检测到的脚本从 small 开始(@smol)");
+    expect(zh.format("cmdScriptSmolDescription")).toBe("cmdScriptSmolDescription");
+  });
+
+  test("script status and switch messages render every public value", () => {
+    for (const lang of ["en", "zh"] as const) {
+      const i18n = createI18n(lang);
+      for (const value of ["off", "judge", "tiny", "small"]) {
+        expect(i18n.format("scriptStatus", value)).toContain(value);
+        expect(i18n.format("scriptSwitched", value)).toContain(value);
+      }
+    }
+  });
+
   test("unknown keys return the key itself (never crash)", () => {
     const i18n = createI18n("en");
     expect(i18n.format("definitely_not_a_key")).toBe("definitely_not_a_key");

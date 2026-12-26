@@ -141,21 +141,27 @@ describe("/auto-approve handler", () => {
     const initial = makeCommandCtx();
     await command().handler("script", initial.ctx);
     expect(initial.messages[0]).toContain("script entry mode: tiny");
-    for (const level of ["judge", "tiny", "smol"] as const) {
+    for (const level of ["off", "judge", "tiny", "small"] as const) {
       const { ctx, messages } = makeCommandCtx();
       await command().handler(`script ${level}`, ctx);
       expect(new ConfigStore(quietLogger, configDir, configDir, configDir).config.scriptReview).toBe(level);
       await command().handler("script", ctx);
       expect(messages.at(-1)).toContain(`script entry mode: ${level}`);
     }
+    // Legacy stored "smol" is not a public slash-command value.
+    const legacy = makeCommandCtx();
+    await command().handler("script smol", legacy.ctx);
+    expect(legacy.messages[0]).toContain("/auto-approve");
+    expect(legacy.messages[0]).toContain("script <off|judge|tiny|small>");
+    expect(new ConfigStore(quietLogger, configDir, configDir, configDir).config.scriptReview).toBe("small");
     const { ctx, messages } = makeCommandCtx();
     await command().handler("script unlimited", ctx);
     expect(messages[0]).toContain("/auto-approve");
-    expect(messages[0]).toContain("script <judge|tiny|smol>");
-    expect(new ConfigStore(quietLogger, configDir, configDir, configDir).config.scriptReview).toBe("smol");
+    expect(messages[0]).toContain("script <off|judge|tiny|small>");
+    expect(new ConfigStore(quietLogger, configDir, configDir, configDir).config.scriptReview).toBe("small");
     const status = makeCommandCtx();
     await command().handler("status", status.ctx);
-    expect(status.messages[0]).toContain("script entry smol");
+    expect(status.messages[0]).toContain("script entry small");
   });
 
   test("no argument toggles enabled and persists the switch", async () => {
@@ -418,15 +424,18 @@ describe("completion provider", () => {
   }
 
   for (const [language, rootDescription, descriptions] of [
-    ["en", "set script entry mode (judge|tiny|smol); escalation caps it", ["judge-first for detected scripts", "start detected scripts at tiny (default)", "start detected scripts directly at smol"]],
-    ["zh", "设置脚本入口模式 (judge|tiny|smol);受 escalation 上限约束", ["检测到的脚本使用裁判优先流程", "检测到的脚本从 tiny 开始(默认)", "检测到的脚本直接从 smol 开始"]],
+    ["en", "set script entry mode (off|judge|tiny|small); escalation caps it", ["no script analysis; ordinary judge-first review", "judge-first for detected scripts", "start detected scripts at tiny (default)", "start detected scripts at small (@smol)"]],
+    ["zh", "设置脚本入口模式 (off|judge|tiny|small);受 escalation 上限约束", ["不进行脚本分析,使用普通的裁判优先审查", "检测到的脚本使用裁判优先流程", "检测到的脚本从 tiny 开始(默认)", "检测到的脚本从 small 开始(@smol)"]],
   ] as const) {
     test(`script completions expose every entry mode (${language})`, () => {
       const provider = createAutoApproveCompletionProvider(createI18n(language));
       expect(provider("")?.find((item) => item.value === "script")?.description).toBe(rootDescription);
-      expect(provider("script ")?.map((item) => item.value)).toEqual(["script judge", "script tiny", "script smol"]);
+      expect(provider("script ")?.map((item) => item.value)).toEqual(["script off", "script judge", "script tiny", "script small"]);
       expect(provider("script ")?.map((item) => item.description)).toEqual([...descriptions]);
       expect(provider("script t")?.map((item) => item.value)).toEqual(["script tiny"]);
+      expect(provider("script s")?.map((item) => item.value)).toEqual(["script small"]);
+      expect(provider("script o")?.map((item) => item.value)).toEqual(["script off"]);
+      expect(provider("script smol")).toBeNull();
       expect(provider("script nope")).toBeNull();
     });
   }

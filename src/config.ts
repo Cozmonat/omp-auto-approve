@@ -22,6 +22,13 @@ export type BlockRisk = "medium" | "high";
 export type FallbackMode = "ask" | "block";
 /** Model tier used for review routing and escalation. */
 export type EscalationLevel = "judge" | "tiny" | "smol";
+/** Public script-review entry mode. Distinct from EscalationLevel: `off`
+ *  disables script analysis (ordinary judge-first review), `judge` keeps
+ *  judge-first script review, `tiny` starts at @tiny, and `small` starts
+ *  at the @smol tier (mapped internally only at the routing boundary).
+ *  The legacy stored value `smol` normalizes to `small`. */
+export type ScriptReviewMode = "off" | "judge" | "tiny" | "small";
+export const SCRIPT_REVIEW_VALUES: readonly ScriptReviewMode[] = ["off", "judge", "tiny", "small"];
 
 export interface AutoApproveConfig {
   /** Master switch. false = pass-through to the native bash tool. */
@@ -37,8 +44,10 @@ export interface AutoApproveConfig {
   fallback: FallbackMode;
   /** Highest permitted review tier. Default smol preserves full escalation. */
   escalation: EscalationLevel;
-  /** Script entry starting tier; bounded by the general escalation ceiling. */
-  scriptReview: EscalationLevel;
+  /** Script review entry mode; bounded by the general escalation ceiling.
+   *  `off` disables script analysis; `judge` is judge-first script review;
+   *  `tiny`/`small` start direct script review at @tiny/@smol. */
+  scriptReview: ScriptReviewMode;
   /** Per-assessment window in ms. 0 = no timeout. Default 30s. */
   timeoutMs: number;
   /** Idle lifetime of the persistent judge child, in ms.
@@ -49,11 +58,22 @@ export interface AutoApproveConfig {
    *  text) the models see as background for WHY the command runs.
    *  0 = command-only judgement (no conversation context).  Default 3000. */
   contextMaxChars: number;
-  /** Budget for script analysis: max characters of each referenced script
+  /** Budget for script analysis: max characters of each executed script
    *  file's contents sent to review prompts, so the models assess what
-   *  a script the command runs actually does. 0 = no script files read.
+   *  a script the command runs actually does. 0 disables content reads
+   *  only: executed scripts are still metadata-inspected and the hard
+   *  3-file and 100000-byte-per-file limits still apply.
    *  Default 100000. */
   scriptMaxChars: number;
+}
+
+/** Parse a stored script-review value, normalizing the legacy `smol`
+ *  spelling to the public `small`. Returns undefined for malformed values. */
+function normalizeScriptReview(value: unknown): ScriptReviewMode | undefined {
+  if (value === "smol") return "small";
+  return (SCRIPT_REVIEW_VALUES as readonly unknown[]).includes(value)
+    ? value as ScriptReviewMode
+    : undefined;
 }
 
 export const DEFAULT_CONFIG: AutoApproveConfig = {
@@ -82,8 +102,7 @@ export function mergeConfig(user: unknown): AutoApproveConfig {
     fallback: u.fallback === "ask" || u.fallback === "block" ? u.fallback : DEFAULT_CONFIG.fallback,
     escalation: u.escalation === "judge" || u.escalation === "tiny" || u.escalation === "smol"
       ? u.escalation : DEFAULT_CONFIG.escalation,
-    scriptReview: u.scriptReview === "judge" || u.scriptReview === "tiny" || u.scriptReview === "smol"
-      ? u.scriptReview : DEFAULT_CONFIG.scriptReview,
+    scriptReview: normalizeScriptReview(u.scriptReview) ?? DEFAULT_CONFIG.scriptReview,
     timeoutMs: typeof u.timeoutMs === "number" && u.timeoutMs >= 0 ? u.timeoutMs : DEFAULT_CONFIG.timeoutMs,
     idleMs: typeof u.idleMs === "number" && u.idleMs >= 0 ? u.idleMs : DEFAULT_CONFIG.idleMs,
     contextMaxChars:
@@ -204,8 +223,9 @@ function applyHostSettings(
     config.escalation = host.escalation;
     applied.push("escalation");
   }
-  if (host.scriptReview === "judge" || host.scriptReview === "tiny" || host.scriptReview === "smol") {
-    config.scriptReview = host.scriptReview;
+  const scriptReview = normalizeScriptReview(host.scriptReview);
+  if (scriptReview !== undefined) {
+    config.scriptReview = scriptReview;
     applied.push("scriptReview");
   }
   if (applied.length > 0) logger?.log(`host plugin settings applied: ${applied.join(", ")}`);
