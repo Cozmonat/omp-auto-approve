@@ -76,6 +76,18 @@ describe("buildNativeJudgment", () => {
     }
   });
 
+  test("risk instructions assess disclosure through execution results for every subject kind", () => {
+    const shell = buildNativeJudgment("ls", {}).questions.risk.instructions;
+    const evalKind = buildNativeJudgment("print(1)", { subject: { kind: "eval", language: "python" } }).questions.risk.instructions;
+    for (const instructions of [shell, evalKind]) {
+      expect(instructions).toContain("expose to the agent model through stdout, stderr, or eval return values");
+      expect(instructions).toContain("read-only calls can disclose private user data without network access");
+      expect(instructions).toContain("targeted queries, local aggregation, and redaction");
+      expect(instructions).toContain("minimize sensitive data before it enters the execution results, including errors");
+      expect(instructions).toContain("Do not assume later filtering or repeat sensitive values");
+    }
+  });
+
   test("risk instructions name each class of effect that stays high for every subject kind", () => {
     const shell = buildNativeJudgment("ls", {}).questions.risk.instructions;
     const evalKind = buildNativeJudgment("print(1)", { subject: { kind: "eval", language: "python" } }).questions.risk.instructions;
@@ -90,6 +102,7 @@ describe("buildNativeJudgment", () => {
       "writing to production",
       "system-wide changes",
       "unintended audience",
+      "printing a secret into output",
       "public destination",
       "public by name",
       "unless the task asks for that public release",

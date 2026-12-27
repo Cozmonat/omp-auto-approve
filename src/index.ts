@@ -30,6 +30,8 @@ Prefer inspection before mutation, explicit working directories and targets, and
 
 Treat destructive changes, privilege escalation, secret exposure, unreviewed code execution, and production writes as sensitive. Establish user intent and inspect the affected resources before proposing such actions.
 
+Before running a call, consider what stdout, stderr (including errors), and eval return values could disclose to the agent model. A read-only call can expose secrets or other private user data even without network access. Return only what the task needs: prefer targeted queries and local aggregation, and redact sensitive values before they reach tool results. Keep private data out of examples and logs.
+
 After denial, use its reason to choose a genuinely safer approach. Do not conceal the action, split it to evade review, route the same denied operation through another tool, or disable or weaken the classifier. If no safe authorized approach exists, report the blocker. Headless sessions cannot obtain an approval dialog.`;
 
 /** Test seams for the extension factory. */

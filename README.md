@@ -125,6 +125,8 @@ Approval feedback follows the selected display mode. Native or silent primary-ju
 
 While active, Auto Approve appends safe-call guidance to the agent's system prompt before each request, preserving the host's existing instructions. It encourages inspection before mutation, explicit targets, and bounded, reversible changes, and forbids evading a denial through another tool or weakening the classifier. Assessment failures are distinguished from unsafe-operation verdicts. Runtime on/off changes affect guidance starting with the next request; disabling does not retract instructions from an already-running request. Guidance is advisory, not a guarantee of approval or safety.
 
+Before execution, the agent is advised to minimize and redact what a call returns, and reviewers are advised to assess what stdout, stderr (including errors), and eval return values could expose to the agent model, even for local read-only calls. Prefer targeted queries and local aggregation over raw output. Auto Approve does not filter or redact tool results at runtime.
+
 ## Configuration
 
 Optional settings live in `~/.omp/agent/auto-approve.json`. Missing values use the defaults below. Runtime commands update only the selected setting.

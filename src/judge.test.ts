@@ -771,6 +771,7 @@ describe("risk policy parity", () => {
     "writing to production",
     "system-wide changes",
     "unintended audience",
+    "printing a secret into output",
     "public destination",
     "public by name",
     "unless the task asks for that public release",
@@ -793,6 +794,16 @@ describe("risk policy parity", () => {
       for (const fragment of highRiskClasses) {
         expect(prompt).toContain(fragment);
       }
+    }
+  });
+
+  test("every prompt lane assesses disclosure through execution results", () => {
+    for (const prompt of [...shellLanes, ...evalLanes]) {
+      expect(prompt).toContain("expose to the agent model through stdout, stderr, or eval return values");
+      expect(prompt).toContain("read-only calls can disclose private user data without network access");
+      expect(prompt).toContain("targeted queries, local aggregation, and redaction");
+      expect(prompt).toContain("minimize sensitive data before it enters the execution results, including errors");
+      expect(prompt).toContain("Do not assume later filtering or repeat sensitive values");
     }
   });
 

@@ -523,13 +523,20 @@ function makeZodStub() {
 }
 
 describe("AutoApprove factory", () => {
-  test("register() exposes the bash and eval shadows and the shutdown hook", async () => {
+  test("register() exposes the bash and eval shadows and the lifecycle hooks", async () => {
+    type StartHandler = (
+      event: { systemPrompt: string | string[] },
+      ctx: ExtensionCtx,
+    ) => void | { systemPrompt: string | string[] } | Promise<void | { systemPrompt: string | string[] }>;
     const configDir = tmpDir();
     const tools: Array<{ name: string; approval?: string; description: string }> = [];
-    const shutdownHandlers: Array<() => Promise<void>> = [];
+    type ShutdownHandler = () => Promise<void>;
+    const shutdownHandlers: ShutdownHandler[] = [];
+    const startHandlers: StartHandler[] = [];
     const pi = {
-      on: (event: string, handler: () => Promise<void>) => {
+      on: (...[event, handler]: ["session_shutdown", ShutdownHandler] | ["before_agent_start", StartHandler]) => {
         if (event === "session_shutdown") shutdownHandlers.push(handler);
+        if (event === "before_agent_start") startHandlers.push(handler);
       },
       sendMessage: () => {},
       registerCommand: () => {},
@@ -555,6 +562,25 @@ describe("AutoApprove factory", () => {
 
     expect(tools.map((x) => x.name)).toEqual(["bash", "eval"]);
     expect(tools[0]?.approval).toBe("exec");
+
+    expect(startHandlers).toHaveLength(1);
+    const start = startHandlers[0]!;
+    const { ctx } = makeCommandCtx();
+    const hostSections = ["Host system instructions", "Host session instructions"];
+    const hostText = hostSections.join("\n\n");
+    const arrayResult = await start({ systemPrompt: hostSections }, ctx);
+    const guidance = Array.isArray(arrayResult?.systemPrompt) ? arrayResult.systemPrompt.at(-1) ?? "" : "";
+    expect(guidance).toContain("stdout, stderr (including errors), and eval return values");
+    expect(guidance).toContain("redact sensitive values before they reach tool results");
+    expect(guidance.split("Before running a call,")).toHaveLength(2);
+    expect(hostSections).toEqual(["Host system instructions", "Host session instructions"]);
+    expect(arrayResult?.systemPrompt).toEqual([...hostSections, guidance]);
+    expect((await start({ systemPrompt: hostText }, ctx))?.systemPrompt).toBe(`${hostText}\n\n${guidance}`);
+
+    plugin.modeManager.setEnabled(false);
+    expect(await start({ systemPrompt: hostSections }, ctx)).toBeUndefined();
+    expect(await start({ systemPrompt: hostText }, ctx)).toBeUndefined();
+
     // The shutdown hook disposes the judge invoker without throwing.
     await shutdownHandlers[0]?.();
   });
