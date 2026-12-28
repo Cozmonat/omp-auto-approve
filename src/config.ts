@@ -11,6 +11,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { SCRIPT_BYTE_BUDGET } from "./scripts";
 import type { LoggerLike } from "./types";
 
 /** Where approval markers appear for auto-approved operations.
@@ -58,12 +59,10 @@ export interface AutoApproveConfig {
    *  text) the models see as background for WHY the command runs.
    *  0 = command-only judgement (no conversation context).  Default 3000. */
   contextMaxChars: number;
-  /** Budget for script analysis: max characters of each executed script
-   *  file's contents sent to review prompts, so the models assess what
-   *  a script the command runs actually does. 0 disables content reads
-   *  only: executed scripts are still metadata-inspected and the hard
-   *  3-file and 100000-byte-per-file limits still apply.
-   *  Default 100000. */
+  /** Per-file character limit for source sent to reviewers, within the
+   *  shared 196608-byte budget for up to three executed files per command.
+   *  Defaults to 196608. 0 disables content reads but keeps metadata
+   *  inspection. Reviewers are told when inspection is incomplete. */
   scriptMaxChars: number;
 }
 
@@ -86,7 +85,7 @@ export const DEFAULT_CONFIG: AutoApproveConfig = {
   timeoutMs: 30_000,
   idleMs: 600_000,
   contextMaxChars: 3_000,
-  scriptMaxChars: 100_000,
+  scriptMaxChars: SCRIPT_BYTE_BUDGET,
 };
 
 /** Merge user config over defaults; every key falls back to its default

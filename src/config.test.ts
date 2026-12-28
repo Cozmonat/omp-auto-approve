@@ -46,7 +46,7 @@ describe("defaults", () => {
     try {
       const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);
       expect(store.config.scriptReview).toBe("tiny");
-      expect(store.config.scriptMaxChars).toBe(100_000);
+      expect(store.config.scriptMaxChars).toBe(196_608);
     } finally {
       env.cleanup();
     }
@@ -193,7 +193,7 @@ describe("file parsing", () => {
     }
   });
 
-  test("scriptMaxChars=0 loads (script analysis disabled); malformed values keep the default", () => {
+  test("scriptMaxChars=0 loads (content reads disabled); malformed values keep the default", () => {
     const env = isolatedHome();
     try {
       fs.writeFileSync(

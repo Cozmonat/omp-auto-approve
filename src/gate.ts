@@ -350,6 +350,8 @@ export class ToolGate {
     let shellSource: ScriptSourceLabel | undefined;
     if (!isEval && cfg.scriptReview !== "off") {
       const scripts = inspectScripts(subject, { cwd, maxChars: cfg.scriptMaxChars, logger });
+      // Only shell-scanner exhaustion prevents review. Incomplete file
+      // inspection is evidence for the reviewer, not a risk verdict.
       if (scripts.overflow) {
         const reason = scripts.overflow;
         if (ctx.hasUI) this.notify(ctx, t.format("notifyBlocked", reason), "warning");
@@ -364,7 +366,7 @@ export class ToolGate {
       if (scripts.contents.length > 0) {
         log(`script analysis: ${scripts.contents.length} referenced file(s) sent to the prompts`);
       }
-      scriptSection = formatScriptSection(scripts.contents);
+      scriptSection = formatScriptSection(scripts);
       if (scripts.detected) shellSource = scriptSourceLabel(scripts);
     }
     const inputs = {

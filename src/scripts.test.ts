@@ -16,6 +16,14 @@ import {
   type ScriptContent,
 } from "./scripts";
 
+// The scanner's command-input ceiling is distinct from the source byte budget.
+const SOURCE_BYTES = 196_608;
+const OVERSIZED_SOURCE = "x".repeat(SOURCE_BYTES + 1);
+function expectBudgetSkip(entry: ScriptContent) {
+  expect(entry.content).toBeUndefined();
+  expect(entry.note).toMatch(/budget|too large/i);
+}
+
 let dir: string;
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-approve-scripts-"));
@@ -97,7 +105,7 @@ describe("inspectScripts", () => {
     expect(result.contents).toEqual([
       { path: sentinel, resolved: path.join(dir, sentinel), note: "missing" },
     ]);
-    expect(logs).toContain("bash: script analysis: skipped file 1: missing");
+    expect(logs.some((line) => /file 1\b.*missing/i.test(line))).toBe(true);
     const joined = logs.join("\n");
     expect(joined).not.toContain(sentinel);
     expect(joined).not.toContain(path.join(dir, sentinel));
@@ -106,20 +114,22 @@ describe("inspectScripts", () => {
 
   test("logs only a file ordinal and fixed reason for an oversized file", () => {
     const sentinel = "oversized-SECRET-9f3c.sh";
-    fs.writeFileSync(path.join(dir, sentinel), "x".repeat(100_001));
+    const bodyMarker = "OVERSIZED-BODY-9f3c";
+    fs.writeFileSync(path.join(dir, sentinel), bodyMarker + OVERSIZED_SOURCE);
     const logs: string[] = [];
     const result = inspectScripts(`bash "${sentinel}"`, {
       cwd: dir,
       logger: { log: (message) => logs.push(message) },
     });
-    expect(result.contents[0].note).toContain("too large");
-    expect(result.overflow).toMatch(/100[,_ ]?000/);
-    expect(logs).toContain("bash: script analysis: skipped file 1: too large");
+    expectBudgetSkip(result.contents[0]);
+    expect(result.overflow).toBeUndefined();
+    expect(logs.some((line) => /file 1\b.*(?:budget|too large)/i.test(line))).toBe(true);
     const joined = logs.join("\n");
     expect(joined).not.toContain(sentinel);
     expect(joined).not.toContain(path.join(dir, sentinel));
     expect(joined).not.toContain(dir);
-    expect(joined).not.toContain("100001");
+    expect(joined).not.toContain(bodyMarker);
+    expect(joined).not.toContain(String(bodyMarker.length + OVERSIZED_SOURCE.length));
   });
 
   test("numbers per-file skip notes by executed-file ordinal without naming files", () => {
@@ -131,8 +141,8 @@ describe("inspectScripts", () => {
       logger: { log: (message) => logs.push(message) },
     });
     expect(result.contents.map((entry) => entry.note)).toEqual(["missing", "missing"]);
-    expect(logs).toContain("bash: script analysis: skipped file 1: missing");
-    expect(logs).toContain("bash: script analysis: skipped file 2: missing");
+    expect(logs.some((line) => /file 1\b.*missing/i.test(line))).toBe(true);
+    expect(logs.some((line) => /file 2\b.*missing/i.test(line))).toBe(true);
     const joined = logs.join("\n");
     expect(joined).not.toContain(first);
     expect(joined).not.toContain(second);
@@ -154,18 +164,19 @@ describe("inspectScripts", () => {
     expect(result.contents[0].content).toBeUndefined();
   });
 
-  test("rounds positive fractional maxChars up without disabling hard limits", () => {
+  test("rounds positive fractional maxChars up without bypassing the byte budget", () => {
     fs.writeFileSync(path.join(dir, "run.sh"), "ab");
     const truncated = inspectScripts("bash run.sh", { cwd: dir, maxChars: 0.5 });
     expect(truncated.contents[0].content).toBe("a\n[... truncated: 1 more characters]");
 
-    fs.writeFileSync(path.join(dir, "large.sh"), "x".repeat(100_001));
-    const overflow = inspectScripts("bash large.sh", { cwd: dir, maxChars: 0.5 });
-    expect(overflow.overflow).toMatch(/100[,_ ]?000/);
+    fs.writeFileSync(path.join(dir, "large.sh"), OVERSIZED_SOURCE);
+    const oversized = inspectScripts("bash large.sh", { cwd: dir, maxChars: 0.5 });
+    expectBudgetSkip(oversized.contents[0]);
+    expect(oversized.overflow).toBeUndefined();
   });
 
-  test("uses the 100000-character default content budget", () => {
-    const body = "a".repeat(5000);
+  test("includes the full source of one file larger than 65,536 bytes by default", () => {
+    const body = "a".repeat(120_000) + "\n# end of source\n";
     fs.writeFileSync(path.join(dir, "default.sh"), body);
     const result = inspectScripts("bash default.sh", { cwd: dir });
     expect(result.contents[0].content).toBe(body);
@@ -179,6 +190,7 @@ describe("inspectScripts", () => {
     expect(result.contents[0].content).toBeDefined();
     expect(result.contents[0].content).toContain("[... truncated: 4000 more characters]");
     expect(result.contents[0].content!.length).toBeLessThan(body.length);
+    expect(formatScriptSection(result)).toContain("Incomplete script inspection");
   });
 
   test("detects inline interpreter scripts without reading files", () => {
@@ -278,7 +290,7 @@ describe("inspectScripts", () => {
 
     // An oversized here-string payload for a non-interpreter is still
     // data: it is neither read nor allowed to overflow the inspection.
-    fs.writeFileSync(path.join(dir, "run.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "run.sh"), OVERSIZED_SOURCE);
     const large = inspectScripts('cat <<< "bash run.sh"', { cwd: dir });
     expect(large.detected).toBe(false);
     expect(large.contents).toEqual([]);
@@ -286,7 +298,7 @@ describe("inspectScripts", () => {
   });
 
   test("non-shell here-strings are inline without inspecting path-like strings", () => {
-    fs.writeFileSync(path.join(dir, "private.txt"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "private.txt"), OVERSIZED_SOURCE);
     for (const command of [
       `python3 <<< 'print("./private.txt")'`,
       `<<< 'print("./private.txt")' python3`,
@@ -301,7 +313,7 @@ describe("inspectScripts", () => {
   });
 
   test("bash here-string is data when a real script positional follows", () => {
-    fs.writeFileSync(path.join(dir, "data.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "data.sh"), OVERSIZED_SOURCE);
     fs.writeFileSync(path.join(dir, "run.sh"), "echo run\n");
     for (const command of [
       "bash <<< 'bash data.sh' run.sh",
@@ -355,14 +367,14 @@ describe("inspectScripts", () => {
   });
 
   test("interpreter stdin redirection without a script file is the executed script, within limits", () => {
-    fs.writeFileSync(path.join(dir, "large.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "large.sh"), OVERSIZED_SOURCE);
     const stdinOnly = inspectScripts("bash < large.sh", { cwd: dir });
     expect(stdinOnly.detected).toBe(true);
     expect(stdinOnly.inline).toBe(true);
     expect(stdinOnly.executedPaths).toEqual(["large.sh"]);
     expect(stdinOnly.contents).toHaveLength(1);
-    expect(stdinOnly.contents[0].note).toContain("too large");
-    expect(stdinOnly.overflow).toMatch(/100[,_ ]?000/);
+    expectBudgetSkip(stdinOnly.contents[0]);
+    expect(stdinOnly.overflow).toBeUndefined();
 
     const cat = inspectScripts("cat < large.sh", { cwd: dir });
     expect(cat.detected).toBe(false);
@@ -389,15 +401,15 @@ describe("inspectScripts", () => {
       expect(result.overflow).toBeUndefined();
     }
 
-    fs.writeFileSync(path.join(dir, "large.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "large.sh"), OVERSIZED_SOURCE);
     for (const command of ["< large.sh bash", "< large.sh env bash", "bash < large.sh"]) {
       const result = inspectScripts(command, { cwd: dir });
       expect(result.detected).toBe(true);
       expect(result.inline).toBe(true);
       expect(result.executedPaths).toEqual(["large.sh"]);
       expect(result.contents).toHaveLength(1);
-      expect(result.contents[0].note).toContain("too large");
-      expect(result.overflow).toMatch(/100[,_ ]?000/);
+      expectBudgetSkip(result.contents[0]);
+      expect(result.overflow).toBeUndefined();
     }
   });
 
@@ -442,9 +454,9 @@ describe("inspectScripts", () => {
   });
 
   test("prefix stdin is data when bash has a positional or -c", () => {
-    fs.writeFileSync(path.join(dir, "data.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "data.sh"), OVERSIZED_SOURCE);
     fs.writeFileSync(path.join(dir, "run.sh"), "echo run\n");
-    fs.writeFileSync(path.join(dir, "private.txt"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "private.txt"), OVERSIZED_SOURCE);
     const rows = [
       {
         command: "< data.sh bash run.sh",
@@ -491,23 +503,22 @@ describe("inspectScripts", () => {
       expect(result.overflow).toBeUndefined();
     }
 
-    fs.writeFileSync(path.join(dir, "run.py"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "run.py"), OVERSIZED_SOURCE);
     for (const command of ["python3 - < run.py", "< run.py python3 -"]) {
       const result = inspectScripts(command, { cwd: dir });
       expect(result.detected).toBe(true);
       expect(result.executedPaths).toEqual(["run.py"]);
       expect(result.contents).toHaveLength(1);
-      expect(result.contents[0].note).toContain("too large");
-      expect(result.overflow).toMatch(/100[,_ ]?000/);
+      expectBudgetSkip(result.contents[0]);
+      expect(result.overflow).toBeUndefined();
     }
     const atZero = inspectScripts("python3 - < run.py", { cwd: dir, maxChars: 0 });
-    expect(atZero.overflow).toMatch(/100[,_ ]?000/);
-    expect(atZero.contents[0].note).toContain("too large");
-    expect(atZero.contents[0].content).toBeUndefined();
+    expect(atZero.overflow).toBeUndefined();
+    expectBudgetSkip(atZero.contents[0]);
   });
 
   test("bash -s reads stdin, not the -- argument", () => {
-    fs.writeFileSync(path.join(dir, "data.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "data.sh"), OVERSIZED_SOURCE);
     fs.writeFileSync(path.join(dir, "run.sh"), "echo run\n");
     const inert = inspectScripts("bash -s -- data.sh < run.sh", { cwd: dir });
     expect(inert.detected).toBe(true);
@@ -518,20 +529,20 @@ describe("inspectScripts", () => {
     expect(inert.overflow).toBeUndefined();
 
     fs.writeFileSync(path.join(dir, "data.sh"), "data\n");
-    fs.writeFileSync(path.join(dir, "run.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "run.sh"), OVERSIZED_SOURCE);
     const large = inspectScripts("bash -s -- data.sh < run.sh", { cwd: dir });
     expect(large.executedPaths).toEqual(["run.sh"]);
-    expect(large.contents[0].note).toContain("too large");
-    expect(large.overflow).toMatch(/100[,_ ]?000/);
-    expect(inspectScripts("bash -s -- data.sh < run.sh", { cwd: dir, maxChars: 0 }).overflow).toMatch(
-      /100[,_ ]?000/,
-    );
+    expectBudgetSkip(large.contents[0]);
+    expect(large.overflow).toBeUndefined();
+    const atZero = inspectScripts("bash -s -- data.sh < run.sh", { cwd: dir, maxChars: 0 });
+    expectBudgetSkip(atZero.contents[0]);
+    expect(atZero.overflow).toBeUndefined();
   });
 
   test("only fd 0 binds stdin script code", () => {
     fs.writeFileSync(path.join(dir, "deploy"), "echo deploy\n");
     fs.writeFileSync(path.join(dir, "run.sh"), "echo run\n");
-    fs.writeFileSync(path.join(dir, "data.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "data.sh"), OVERSIZED_SOURCE);
     const rows = [
       {
         command: "bash < deploy",
@@ -570,8 +581,8 @@ describe("inspectScripts", () => {
       expect(result.overflow).toBeUndefined();
     }
 
-    fs.writeFileSync(path.join(dir, "deploy"), "x".repeat(100_001));
-    fs.writeFileSync(path.join(dir, "run.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "deploy"), OVERSIZED_SOURCE);
+    fs.writeFileSync(path.join(dir, "run.sh"), OVERSIZED_SOURCE);
     fs.writeFileSync(path.join(dir, "data.sh"), "data\n");
     for (const command of [
       "bash < deploy",
@@ -581,10 +592,12 @@ describe("inspectScripts", () => {
     ]) {
       const result = inspectScripts(command, { cwd: dir });
       expect(result.executedPaths).toHaveLength(1);
-      expect(result.contents[0].note).toContain("too large");
-      expect(result.overflow).toMatch(/100[,_ ]?000/);
+      expectBudgetSkip(result.contents[0]);
+      expect(result.overflow).toBeUndefined();
     }
-    expect(inspectScripts("bash 0< run.sh", { cwd: dir, maxChars: 0 }).overflow).toMatch(/100[,_ ]?000/);
+    const atZero = inspectScripts("bash 0< run.sh", { cwd: dir, maxChars: 0 });
+    expectBudgetSkip(atZero.contents[0]);
+    expect(atZero.overflow).toBeUndefined();
   });
 
   test("multiline pipes to sh survive newlines and comments", () => {
@@ -609,7 +622,7 @@ describe("inspectScripts", () => {
   });
 
   test("stdin redirection operand is data when a script positional is supplied", () => {
-    fs.writeFileSync(path.join(dir, "large.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "large.sh"), OVERSIZED_SOURCE);
     fs.writeFileSync(path.join(dir, "evil.sh"), "echo evil\n");
     for (const command of [
       "bash < large.sh evil.sh",
@@ -627,7 +640,7 @@ describe("inspectScripts", () => {
   });
 
   test("stdin redirection is data when inline code is supplied, and source stdin is executed", () => {
-    fs.writeFileSync(path.join(dir, "large.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "large.sh"), OVERSIZED_SOURCE);
     for (const command of ["bash -c 'echo hi' < large.sh", "bash -c'echo hi' < large.sh"]) {
       const result = inspectScripts(command, { cwd: dir });
       expect(result.detected).toBe(true);
@@ -687,12 +700,12 @@ describe("inspectScripts", () => {
     expect(sourced.executedPaths).toEqual(["./env"]);
     expect(sourced.contents[0].content).toBe("export X=1\n");
 
-    // Oversized extensionless executed files overflow the byte limit.
-    fs.writeFileSync(path.join(dir, "large"), "x".repeat(100_001));
+    // Oversized extensionless executed files are unavailable for inspection.
+    fs.writeFileSync(path.join(dir, "large"), OVERSIZED_SOURCE);
     const large = inspectScripts("bash ./large", { cwd: dir });
     expect(large.executedPaths).toEqual(["./large"]);
-    expect(large.overflow).toMatch(/100[,_ ]?000/);
-    expect(large.contents[0].note).toContain("too large");
+    expect(large.overflow).toBeUndefined();
+    expectBudgetSkip(large.contents[0]);
 
     // Non-executed path mentions of the same files are never read.
     for (const command of ["echo ./deploy", "cat ./deploy", "cp ./deploy other"]) {
@@ -744,11 +757,11 @@ describe("inspectScripts", () => {
     expect(missing.overflow).toBeUndefined();
 
     // Oversized bare scripts stay subject to the byte limit.
-    fs.writeFileSync(path.join(dir, "large"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "large"), OVERSIZED_SOURCE);
     const large = inspectScripts("bash large", { cwd: dir });
     expect(large.executedPaths).toEqual(["large"]);
-    expect(large.overflow).toMatch(/100[,_ ]?000/);
-    expect(large.contents[0].note).toContain("too large");
+    expect(large.overflow).toBeUndefined();
+    expectBudgetSkip(large.contents[0]);
   });
 
   test("bare extensionless positional scripts preserve glob, expansion and URL exclusions", () => {
@@ -942,8 +955,9 @@ describe("inspectScripts", () => {
       { cwd: dir },
     );
     expect(bounded.detected).toBe(true);
-    expect(bounded.overflow).toMatch(/\b3\b/);
-    expect(bounded.overflow?.endsWith(".")).toBe(true);
+    expect(bounded.contents.map(({ path }) => path)).toEqual(["first.sh", "second.sh", "third.sh"]);
+    expect(bounded.omittedFiles).toBe(1);
+    expect(bounded.overflow).toBeUndefined();
   });
 
   test("detects piped-to-shell commands without reading the URL", () => {
@@ -991,7 +1005,7 @@ describe("inspectScripts", () => {
   });
 
   test("attached braces on an oversized file are not read or overflow", () => {
-    fs.writeFileSync(path.join(dir, "large.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "large.sh"), OVERSIZED_SOURCE);
     const result = inspectScripts("echo{large.sh}", { cwd: dir });
     expect(result.detected).toBe(false);
     expect(result.executedPaths).toEqual([]);
@@ -1025,7 +1039,7 @@ describe("inspectScripts", () => {
   });
 
   test("non-executed oversized files are not read and do not overflow", () => {
-    fs.writeFileSync(path.join(dir, "large.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "large.sh"), OVERSIZED_SOURCE);
     const result = inspectScripts("cat large.sh", { cwd: dir });
     expect(result.detected).toBe(false);
     expect(result.contents).toEqual([]);
@@ -1115,7 +1129,7 @@ describe("inspectScripts", () => {
       expect(result.overflow).toBeUndefined();
     }
 
-    fs.writeFileSync(path.join(dir, "sub", "run.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "sub", "run.sh"), OVERSIZED_SOURCE);
     for (const command of [
       "env -C sub bash run.sh",
       "env --chdir=sub bash run.sh",
@@ -1125,8 +1139,8 @@ describe("inspectScripts", () => {
       const result = inspectScripts(command, { cwd: dir });
       expect(result.executedPaths).toEqual(["run.sh"]);
       expect(result.contents[0].resolved).toBe(path.join(dir, "sub", "run.sh"));
-      expect(result.contents[0].note).toContain("too large");
-      expect(result.overflow).toMatch(/100[,_ ]?000/);
+      expectBudgetSkip(result.contents[0]);
+      expect(result.overflow).toBeUndefined();
     }
   });
 
@@ -1156,13 +1170,13 @@ describe("inspectScripts", () => {
     ]);
     expect(redirected.overflow).toBeUndefined();
 
-    fs.writeFileSync(path.join(dir, "sub", "run.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "sub", "run.sh"), OVERSIZED_SOURCE);
     for (const command of nested) {
       const result = inspectScripts(command, { cwd: dir });
       expect(result.executedPaths).toEqual(["run.sh"]);
       expect(result.contents[0].resolved).toBe(path.join(dir, "sub", "run.sh"));
-      expect(result.contents[0].note).toContain("too large");
-      expect(result.overflow).toMatch(/100[,_ ]?000/);
+      expectBudgetSkip(result.contents[0]);
+      expect(result.overflow).toBeUndefined();
     }
   });
 
@@ -1195,7 +1209,7 @@ describe("inspectScripts", () => {
   });
 
   test("computed chdir is script-like without guessing a cwd file", () => {
-    fs.writeFileSync(path.join(dir, "run.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "run.sh"), OVERSIZED_SOURCE);
     for (const command of [
       `env -C "$SUB" bash run.sh`,
       `env --chdir="$SUB" bash run.sh`,
@@ -1212,7 +1226,7 @@ describe("inspectScripts", () => {
     }
 
     fs.mkdirSync(path.join(dir, "sub"));
-    fs.writeFileSync(path.join(dir, "sub", "run.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "sub", "run.sh"), OVERSIZED_SOURCE);
     for (const command of [
       `env --chdir="$(printf sub)" bash run.sh`,
       `env -C$(printf sub) bash run.sh`,
@@ -1327,18 +1341,21 @@ describe("inspectScripts", () => {
       expect(result.overflow).toBeUndefined();
     }
 
-    fs.writeFileSync(path.join(dir, "setup.js"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "setup.js"), OVERSIZED_SOURCE);
     for (const command of forms) {
       const result = inspectScripts(command, { cwd: dir });
       expect(result.executedPaths).toEqual(["./setup.js", "app.js"]);
-      expect(result.contents).toHaveLength(1);
+      expect(result.contents).toHaveLength(2);
       expect(result.contents[0].path).toBe("./setup.js");
-      expect(result.contents[0].note).toContain("too large");
-      expect(result.overflow).toMatch(/100[,_ ]?000/);
+      expectBudgetSkip(result.contents[0]);
+      expect(result.contents[1]).toEqual({
+        path: "app.js", resolved: path.join(dir, "app.js"), content: "console.log('app')\n",
+      });
+      expect(result.overflow).toBeUndefined();
     }
-    expect(inspectScripts("node --require=./setup.js app.js", { cwd: dir, maxChars: 0 }).overflow).toMatch(
-      /100[,_ ]?000/,
-    );
+    const atZero = inspectScripts("node --require=./setup.js app.js", { cwd: dir, maxChars: 0 });
+    expectBudgetSkip(atZero.contents[0]);
+    expect(atZero.overflow).toBeUndefined();
 
     for (const command of ["node -r dotenv/config app.js", "node --require dotenv/config app.js"]) {
       const result = inspectScripts(command, { cwd: dir });
@@ -1355,7 +1372,7 @@ describe("inspectScripts", () => {
     expect(after.overflow).toBeUndefined();
 
     fs.mkdirSync(path.join(dir, "sub"));
-    fs.writeFileSync(path.join(dir, "sub", "setup.js"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "sub", "setup.js"), OVERSIZED_SOURCE);
     for (const command of [
       "node --require=./$(printf sub/)setup.js app.js",
       "node -r./$(printf sub/)setup.js app.js",
@@ -1375,7 +1392,7 @@ describe("inspectScripts", () => {
   });
 
   test("generic -exec arguments do not promote script-looking operands", () => {
-    fs.writeFileSync(path.join(dir, "value.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "value.sh"), OVERSIZED_SOURCE);
     fs.writeFileSync(path.join(dir, "run.sh"), "echo run\n");
     const rows = [
       {
@@ -1426,10 +1443,10 @@ describe("inspectScripts", () => {
     }
   });
 
-  test("only run subcommands collect bun and deno scripts", () => {
+  test("bun and deno run collect scripts, not build, add or format operands", () => {
     fs.writeFileSync(path.join(dir, "app.ts"), "console.log('app')\n");
-    fs.writeFileSync(path.join(dir, "input.ts"), "x".repeat(100_001));
-    fs.writeFileSync(path.join(dir, "pkg"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "input.ts"), OVERSIZED_SOURCE);
+    fs.writeFileSync(path.join(dir, "pkg"), OVERSIZED_SOURCE);
     for (const command of ["bun add pkg", "bun build input.ts", "deno fmt input.ts"]) {
       const result = inspectScripts(command, { cwd: dir });
       expect(result.detected).toBe(false);
@@ -1448,10 +1465,376 @@ describe("inspectScripts", () => {
     }
   });
 
+  test("collects both explicit Bun test files in full without reading test filter values", () => {
+    const first = "// " + "a".repeat(132_000) + "\n// first tail\n";
+    const second = "// " + "b".repeat(55_000) + "\n// second tail\n";
+    fs.writeFileSync(path.join(dir, "first.test.ts"), first);
+    fs.writeFileSync(path.join(dir, "second.test.ts"), second);
+    fs.writeFileSync(path.join(dir, "private.test.ts"), OVERSIZED_SOURCE);
+    for (const flag of ["-t ./private.test.ts", "--test-name-pattern ./private.test.ts"]) {
+      const result = inspectScripts(`bun test ./first.test.ts ${flag} ./second.test.ts`, { cwd: dir });
+      expect(result.detected).toBe(true);
+      expect(result.executedPaths).toEqual(["./first.test.ts", "./second.test.ts"]);
+      expect(result.contents.map(({ content }) => content)).toEqual([first, second]);
+      expect(result.overflow).toBeUndefined();
+    }
+
+    const argv = inspectScripts("bun run ./first.test.ts ./private.test.ts ./second.test.ts", { cwd: dir });
+    expect(argv.executedPaths).toEqual(["./first.test.ts"]);
+    expect(argv.contents.map(({ content }) => content)).toEqual([first]);
+    expect(argv.overflow).toBeUndefined();
+  });
+
+  test("does not expose Bun test sources from an uncertain cwd or operand role", () => {
+    fs.mkdirSync(path.join(dir, "sub"));
+    const first = "// first body in the original cwd\n";
+    const second = "// second body in the original cwd\n";
+    const privateBody = "// private filter operand body\n";
+    fs.writeFileSync(path.join(dir, "first.test.ts"), first);
+    fs.writeFileSync(path.join(dir, "second.test.ts"), second);
+    fs.writeFileSync(path.join(dir, "private.test.ts"), privateBody);
+    fs.writeFileSync(path.join(dir, "real.test.ts"), "// real test\n");
+    fs.writeFileSync(path.join(dir, "setup.sh"), "cd sub\n");
+    fs.writeFileSync(path.join(dir, "sub", "first.test.ts"), "// first in sub\n");
+    fs.writeFileSync(path.join(dir, "sub", "second.test.ts"), "// second in sub\n");
+
+    for (const { command, hidden } of [
+      { command: "cd sub && bun test ./first.test.ts ./second.test.ts", hidden: [first, second] },
+      { command: 'cd "$SUB" && bun test ./first.test.ts ./second.test.ts', hidden: [first, second] },
+      { command: "bun test ./first.test.ts {--only,-t} ./private.test.ts", hidden: [privateBody] },
+      { command: "eval 'cd sub' && bun test ./first.test.ts", hidden: [first] },
+      { command: "source ./setup.sh && bun test ./first.test.ts", hidden: [first] },
+      { command: ". ./setup.sh && bun test ./first.test.ts", hidden: [first] },
+      {
+        command: "bun test --env-file <(printf x) -t ./private.test.ts ./real.test.ts",
+        hidden: [privateBody],
+      },
+      { command: String.raw`bun test "./pri\vate.test.ts"`, hidden: [privateBody] },
+      ...["-execdir", "-okdir"].map((action) => ({
+        command: `find sub -name marker ${action} bun test ./first.test.ts ./second.test.ts \\;`,
+        hidden: [first, second],
+      })),
+    ]) {
+      const result = inspectScripts(command, { cwd: dir });
+      expect(result.detected).toBe(true);
+      expect(result.overflow).toBeUndefined();
+      const section = formatScriptSection(result);
+      expect(section).toContain("Incomplete script inspection");
+      for (const body of hidden) {
+        expect(result.contents.some(({ content }) => content?.includes(body.trim()))).toBe(false);
+        expect(section).not.toContain(body.trim());
+      }
+    }
+
+    const quoted = inspectScripts("bun test ./first.test.ts -t '{--only,-t}' ./second.test.ts", { cwd: dir });
+    expect(quoted.executedPaths).toEqual(["./first.test.ts", "./second.test.ts"]);
+    expect(quoted.contents.map(({ content }) => content)).toEqual([first, second]);
+    expect(formatScriptSection(quoted)).not.toContain("Incomplete script inspection");
+
+    for (const action of ["-exec", "-ok"]) {
+      const command = `find sub -name marker ${action} bun test ./first.test.ts ./second.test.ts \\;`;
+      const result = inspectScripts(command, { cwd: dir });
+      expect(result.contents.map(({ content }) => content)).toEqual([first, second]);
+      expect(result.overflow).toBeUndefined();
+      expect(formatScriptSection(result)).not.toContain("Incomplete script inspection");
+    }
+
+    const mixed = inspectScripts("bun test ./first.test.ts second.test.ts", { cwd: dir });
+    expect(mixed.detected).toBe(true);
+    expect(mixed.overflow).toBeUndefined();
+    const mixedSection = formatScriptSection(mixed);
+    expect(mixedSection).toContain("Incomplete script inspection");
+    expect(mixedSection).toContain(first.trim());
+    expect(mixedSection).not.toContain(second.trim());
+  });
+
+  test("warns about an unresolved cwd for ordinary interpreter scripts without leaking stale source", () => {
+    fs.mkdirSync(path.join(dir, "sub"));
+    const stale = "echo private original cwd";
+    const known = "echo available known script";
+    fs.writeFileSync(path.join(dir, "run.sh"), `${stale}\n`);
+    fs.writeFileSync(path.join(dir, "known.sh"), `${known}\n`);
+    fs.writeFileSync(path.join(dir, "sub", "run.sh"), "echo target cwd\n");
+
+    for (const prefix of ["", "bash ./known.sh; "]) {
+      const result = inspectScripts(`${prefix}cd sub && bash ./run.sh`, { cwd: dir });
+      expect(result.detected).toBe(true);
+      expect(result.overflow).toBeUndefined();
+      expect(result.contents.some(({ content }) => content?.includes(stale))).toBe(false);
+
+      const section = formatScriptSection(result);
+      expect(section).toContain("Incomplete script inspection");
+      expect(section).not.toContain(stale);
+      if (prefix) expect(section).toContain(known);
+    }
+  });
+
+  test("does not treat a split-string wrapper's trailing data as independent Bun execution", () => {
+    const decoys = ["// first decoy body", "// private decoy body"];
+    fs.writeFileSync(path.join(dir, "first.test.ts"), decoys[0]);
+    fs.writeFileSync(path.join(dir, "private.test.ts"), decoys[1]);
+    fs.writeFileSync(path.join(dir, "known.sh"), "echo independent known source\n");
+    for (const [wrapper, unresolved] of [
+      ["env -S 'echo' bun test ./first.test.ts ./private.test.ts", false],
+      ["env -S'echo' bun test ./first.test.ts ./private.test.ts", false],
+      ["env --split-string='echo' bun test ./first.test.ts ./private.test.ts", false],
+      ["env -S 'echo ignored; bun test ./first.test.ts ./private.test.ts'", false],
+      ["env -u {FOO,echo} bun test ./first.test.ts ./private.test.ts", false],
+      ["env -S echo { bun test ./first.test.ts ./private.test.ts }", false],
+      ["echo { bun test ./first.test.ts ./private.test.ts }", false],
+      ["env -S 'env -C sub bun test' ./first.test.ts ./private.test.ts", true],
+    ] as const) {
+      const result = inspectScripts(`${wrapper}; bash ./known.sh`, { cwd: dir });
+      expect(result.overflow).toBeUndefined();
+      const section = formatScriptSection(result);
+      if (unresolved) expect(section).toContain("Incomplete script inspection");
+      expect(section).toContain("echo independent known source");
+      for (const decoy of decoys) {
+        expect(result.contents.some(({ content }) => content?.includes(decoy))).toBe(false);
+        expect(section).not.toContain(decoy);
+      }
+    }
+  });
+
+  test("does not expose a cwd decoy by collapsing parent traversal across a directory symlink", () => {
+    fs.mkdirSync(path.join(dir, "other", "sub"), { recursive: true });
+    fs.symlinkSync(path.join(dir, "other", "sub"), path.join(dir, "link"));
+    const stale = "// stale original cwd suite";
+    fs.writeFileSync(path.join(dir, "suite.test.ts"), stale);
+    fs.writeFileSync(path.join(dir, "other", "suite.test.ts"), "// suite reached through the link\n");
+    const known = path.join(dir, "known.sh");
+    fs.writeFileSync(known, "echo independent traversal source\n");
+    for (const [command, cwd] of [
+      ["env -C link/.. bun test ./suite.test.ts", dir],
+      ["bun test ./link/../suite.test.ts", dir],
+      ["bun test ./suite.test.ts", `${dir}/link/..`],
+    ]) {
+      const result = inspectScripts(`${command}; bash "${known}"`, { cwd });
+      expect(result.detected).toBe(true);
+      expect(result.overflow).toBeUndefined();
+      expect(result.contents.some(({ content }) => content?.includes(stale))).toBe(false);
+
+      const section = formatScriptSection(result);
+      expect(section).toContain("Incomplete script inspection");
+      expect(section).toContain("echo independent traversal source");
+      expect(section).not.toContain(stale);
+    }
+  });
+
+  test("preserves numeric option values adjacent to Bash redirections without exposing filter data", () => {
+    const first = "// known test source";
+    const privateBody = "// private filter source";
+    fs.writeFileSync(path.join(dir, "first.test.ts"), first);
+    fs.writeFileSync(path.join(dir, "private.test.ts"), privateBody);
+
+    for (const redirection of [
+      "--timeout '1000'>out",
+      '--timeout "1000">out',
+      String.raw`--timeout \1000>out`,
+      "--timeout 10'00'>out",
+      "--timeout $'1000'>out",
+      "--timeout 1000&>out",
+      "2>out",
+    ]) {
+      const result = inspectScripts(
+        `bun test ./first.test.ts ${redirection} -t ./private.test.ts`, { cwd: dir },
+      );
+      expect(result.contents.map(({ content }) => content)).toEqual([first]);
+      expect(formatScriptSection(result)).not.toContain(privateBody);
+      expect(result.overflow).toBeUndefined();
+    }
+
+    const listing = inspectScripts(
+      "sudo -S -p '1'>out -l bun test ./first.test.ts ./private.test.ts", { cwd: dir },
+    );
+    expect(listing.contents.every(({ content }) => content === undefined)).toBe(true);
+    const section = formatScriptSection(listing);
+    expect(section).not.toContain(first);
+    expect(section).not.toContain(privateBody);
+    expect(listing.overflow).toBeUndefined();
+  });
+
+  test("does not read Bun operands from sudo list, edit, or login invocations", () => {
+    const first = "// first caller cwd source";
+    const privateBody = "// private caller cwd source";
+    fs.writeFileSync(path.join(dir, "first.test.ts"), first);
+    fs.writeFileSync(path.join(dir, "private.test.ts"), privateBody);
+    const operands = "./first.test.ts ./private.test.ts";
+
+    for (const [command, login] of [
+      ...["-l", "-nl", "-Sl", "--list", "-e", "--edit"].map((flag) => [
+        `sudo ${flag} bun test ${operands}`, false,
+      ] as const),
+      ...["-i", "-ni", "--login"].map((flag) => [
+        `sudo ${flag} bun test ${operands}`, true,
+      ] as const),
+      ["sudo -i bun test -t smoke ./private.test.ts", true],
+    ] as const) {
+      const result = inspectScripts(command, { cwd: dir });
+      expect(result.overflow).toBeUndefined();
+      expect(result.contents.every(({ content }) => content === undefined)).toBe(true);
+      const section = formatScriptSection(result);
+      expect(section).not.toContain(first);
+      expect(section).not.toContain(privateBody);
+      if (login) {
+        expect(result.detected).toBe(true);
+        expect(section).toContain("Incomplete script inspection");
+      }
+    }
+
+    for (const wrapper of [
+      "sudo", "sudo -S", "sudo -Sn", "sudo --stdin", "sudo --askpass",
+      "sudo --bell", "sudo --preserve-groups", "sudo --reset-timestamp",
+    ]) {
+      const ordinary = inspectScripts(`${wrapper} bun test ${operands}`, { cwd: dir });
+      expect(ordinary.contents.map(({ content }) => content)).toEqual([first, privateBody]);
+      expect(ordinary.overflow).toBeUndefined();
+      expect(formatScriptSection(ordinary)).not.toContain("Incomplete script inspection");
+    }
+
+    const cr = inspectScripts("bun test ./first.test.ts -t prefix\r./private.test.ts", { cwd: dir });
+    expect(cr.contents.map(({ content }) => content).filter((content) => content !== undefined)).toEqual([first]);
+    expect(formatScriptSection(cr)).not.toContain(privateBody);
+    expect(cr.overflow).toBeUndefined();
+  });
+
+  test("doas config checks and credential clearing do not inspect named Bun tests", () => {
+    const sources = ["// first named test body", "// private named test body"];
+    fs.writeFileSync(path.join(dir, "first.test.ts"), sources[0]);
+    fs.writeFileSync(path.join(dir, "private.test.ts"), sources[1]);
+    fs.writeFileSync(path.join(dir, "doas.conf"), "permit someone\n");
+    const command = "bun test ./first.test.ts ./private.test.ts";
+
+    for (const flags of ["-C ./doas.conf", "-C./doas.conf", "-nC./doas.conf", "-nC ./doas.conf", "-L"]) {
+      const result = inspectScripts(`doas ${flags} ${command}`, { cwd: dir });
+      expect(result.overflow).toBeUndefined();
+      expect(result.contents.every(({ content }) => content === undefined)).toBe(true);
+      const section = formatScriptSection(result);
+      for (const body of sources) expect(section).not.toContain(body);
+    }
+
+    for (const wrapper of ["doas -n -u someone", "sudo -C 3"]) {
+      const result = inspectScripts(`${wrapper} ${command}`, { cwd: dir });
+      expect(result.contents.map(({ content }) => content)).toEqual(sources);
+      expect(result.overflow).toBeUndefined();
+    }
+  });
+
+  test("keeps literal wrapper tilde directories relative to the supplied cwd", () => {
+    const literalTilde = path.join(dir, "~");
+    fs.mkdirSync(path.join(literalTilde, "sub"), { recursive: true });
+    const suite = `${path.basename(dir)}.test.ts`;
+    const rootBody = "// test under literal tilde";
+    const subBody = "// test under literal tilde subdirectory";
+    fs.writeFileSync(path.join(literalTilde, suite), rootBody);
+    fs.writeFileSync(path.join(literalTilde, "sub", suite), subBody);
+
+    for (const [cwdArg, location, body] of [
+      ["./~", literalTilde, rootBody],
+      ["'~/sub'", path.join(literalTilde, "sub"), subBody],
+    ]) {
+      const result = inspectScripts(`env -C ${cwdArg} bun test ./${suite}`, { cwd: dir });
+      expect(result.detected).toBe(true);
+      expect(result.overflow).toBeUndefined();
+      const target = path.join(location, suite);
+      for (const { resolved } of result.contents) {
+        if (resolved !== undefined) expect(resolved).toBe(target);
+      }
+      const collected = result.contents.flatMap(({ content }) => content === undefined ? [] : [content]);
+      if (collected.length > 0) {
+        expect(collected).toEqual([body]);
+      } else {
+        expect(formatScriptSection(result)).toContain("Incomplete script inspection");
+      }
+    }
+  });
+
+  test("keeps named Bun test source without guessing preload contents", () => {
+    const decoy = "// setup argument decoy";
+    const known = "// known named test";
+    fs.writeFileSync(path.join(dir, "setup.ts"), decoy);
+    fs.writeFileSync(path.join(dir, "known.test.ts"), known);
+    for (const option of [
+      "-r ./setup.ts",
+      "--preload ./setup.ts",
+      "--preload=./setup.ts",
+      "--import setup.ts",
+      "--require setup.ts",
+    ]) {
+      const result = inspectScripts(`bun test ${option} ./known.test.ts`, { cwd: dir });
+      expect(result.detected).toBe(true);
+      expect(result.overflow).toBeUndefined();
+      const section = formatScriptSection(result);
+      expect(section).toContain("Incomplete script inspection");
+      expect(section).toContain(known);
+      if (!option.includes("./")) {
+        expect(result.contents.some(({ content }) => content?.includes(decoy))).toBe(false);
+        expect(section).not.toContain(decoy);
+      }
+    }
+  });
+
+  test("warns about Bun run preloads only before the entry script", () => {
+    const setup = "// setup module must not enter review";
+    const app = "// known entry script";
+    fs.writeFileSync(path.join(dir, "setup.ts"), setup);
+    fs.writeFileSync(path.join(dir, "app.ts"), app);
+
+    for (const [args, warns] of [
+      ["--preload=./setup.ts ./app.ts", true],
+      ["-r ./setup.ts ./app.ts", true],
+      ["./app.ts --preload=./setup.ts", false],
+    ] as const) {
+      const result = inspectScripts(`bun run ${args}`, { cwd: dir });
+      expect(result.detected).toBe(true);
+      expect(result.overflow).toBeUndefined();
+      expect(result.contents.flatMap(({ content }) => content === undefined ? [] : [content])).toEqual([app]);
+      const section = formatScriptSection(result);
+      expect(section).not.toContain(setup);
+      expect(section.includes("Incomplete script inspection")).toBe(warns);
+    }
+  });
+
+  test("collects both named Bun tests around boolean and attached-value flags", () => {
+    const first = "// first Bun test\n";
+    const second = "// second Bun test\n";
+    fs.writeFileSync(path.join(dir, "first.test.ts"), first);
+    fs.writeFileSync(path.join(dir, "second.test.ts"), second);
+    for (const args of [
+      "--bail ./first.test.ts ./second.test.ts",
+      "./first.test.ts --bail ./second.test.ts",
+      "./first.test.ts ./second.test.ts --bail",
+      "--bail=2 ./first.test.ts ./second.test.ts",
+      "--isolate ./first.test.ts ./second.test.ts",
+      "--parallel=1 ./first.test.ts ./second.test.ts",
+    ]) {
+      const result = inspectScripts(`bun test ${args}`, { cwd: dir });
+      expect(result.executedPaths).toEqual(["./first.test.ts", "./second.test.ts"]);
+      expect(result.contents.map(({ content }) => content)).toEqual([first, second]);
+      expect(result.overflow).toBeUndefined();
+      expect(formatScriptSection(result)).not.toContain("Incomplete script inspection");
+    }
+  });
+
+  test("bounds total scanner work for short Bun test paths under a shared long wrapper cwd", () => {
+    const wrapperCwd = "foldername/".repeat(100);
+    const paths = Array.from({ length: 120 }, (_, index) => `./${index}.test.ts`);
+    const command = `env -C ${wrapperCwd} bun test ${paths.join(" ")}`;
+    // The command itself is small, but considering the wrapper cwd with each path is not.
+    expect(command.length).toBeLessThan(4_000);
+    expect(wrapperCwd.length * paths.length).toBeGreaterThan(100_000);
+    fs.writeFileSync(path.join(dir, "0.test.ts"), "// must not return a partial snapshot\n");
+
+    const result = inspectScripts(command, { cwd: dir });
+    expect(result.detected).toBe(true);
+    expect(result.overflow).toBeDefined();
+    expect(result.contents).toEqual([]);
+  });
+
   test("subcommand roles are resolved once for bun and deno", () => {
-    fs.writeFileSync(path.join(dir, "build"), "x".repeat(100_001));
-    fs.writeFileSync(path.join(dir, "app.ts"), "x".repeat(100_001));
-    fs.writeFileSync(path.join(dir, "input.ts"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "build"), OVERSIZED_SOURCE);
+    fs.writeFileSync(path.join(dir, "app.ts"), OVERSIZED_SOURCE);
+    fs.writeFileSync(path.join(dir, "input.ts"), OVERSIZED_SOURCE);
     for (const command of [
       "bun run build",
       "bun test",
@@ -1648,7 +2031,9 @@ describe("inspectScripts", () => {
       "sudo bash first.sh; sudo bash second.sh; sudo bash third.sh; sudo bash fourth.sh",
       { cwd: dir },
     );
-    expect(bounded.overflow).toMatch(/\b3\b/);
+    expect(bounded.contents.map(({ path }) => path)).toEqual(["first.sh", "second.sh", "third.sh"]);
+    expect(bounded.omittedFiles).toBe(1);
+    expect(bounded.overflow).toBeUndefined();
   });
 
   test("sudo bare command words are commands, not login users", () => {
@@ -1700,9 +2085,6 @@ describe("inspectScripts", () => {
       'env -S "bash run.sh"',
       "env --split-string 'bash run.sh'",
       "env -S'bash run.sh'",
-      "sudo --command 'bash run.sh'",
-      "sudo --command='bash run.sh'",
-      "sudo -C 'bash run.sh'",
     ]) {
       const result = inspectScripts(command, { cwd: dir });
       expect(result.executedPaths).toEqual(["run.sh"]);
@@ -1715,18 +2097,36 @@ describe("inspectScripts", () => {
     }
     // A command string is scanned as a command: a non-interpreter there
     // only contributes references, and an expansion fails closed.
-    const custom = inspectScripts("sudo --command 'custombin run.sh'", { cwd: dir });
+    const custom = inspectScripts("env --split-string 'custombin run.sh'", { cwd: dir });
     expect(custom.executedPaths).toEqual([]);
     expect(custom.references).toEqual(["run.sh"]);
     expect(custom.detected).toBe(false);
     expect(inspectScripts("env -S 'echo hi'", { cwd: dir }).detected).toBe(false);
     expect(inspectScripts("env -S 'bash $SCRIPT'", { cwd: dir }).uncertain).toBe(true);
-    // Command strings stay within the executed-file limit.
+    // Each wrapper starts one command and all share the executed-file limit.
     const bounded = inspectScripts(
-      "env -S 'bash first.sh; bash second.sh; bash third.sh; bash fourth.sh'",
+      "env -S 'bash first.sh'; env -S 'bash second.sh'; env -S 'bash third.sh'; env -S 'bash fourth.sh'",
       { cwd: dir },
     );
-    expect(bounded.overflow).toMatch(/\b3\b/);
+    expect(bounded.contents.map(({ path }) => path)).toEqual(["first.sh", "second.sh", "third.sh"]);
+    expect(bounded.omittedFiles).toBe(1);
+    expect(bounded.overflow).toBeUndefined();
+  });
+
+  test("sudo close-from values preserve the distinction between execution and a list query", () => {
+    const body = "echo wrapped\n";
+    fs.writeFileSync(path.join(dir, "run.sh"), body);
+    for (const option of ["-C 3", "--close-from=3"]) {
+      const execution = inspectScripts(`sudo ${option} bash run.sh`, { cwd: dir });
+      expect(execution.executedPaths).toEqual(["run.sh"]);
+      expect(execution.contents.map(({ content }) => content)).toEqual([body]);
+      expect(execution.overflow).toBeUndefined();
+
+      const listing = inspectScripts(`sudo ${option} -l bash run.sh`, { cwd: dir });
+      expect(listing.executedPaths).toEqual([]);
+      expect(listing.contents).toEqual([]);
+      expect(listing.overflow).toBeUndefined();
+    }
   });
 
   test("wrapper flags with attached or separate values do not hide the real command", () => {
@@ -1974,11 +2374,14 @@ describe("inspectScripts", () => {
       { cwd: dir, maxChars: 0 },
     );
     expect(many.detected).toBe(true);
-    expect(many.overflow).toMatch(/\b3\b/);
+    expect(many.contents.map(({ path }) => path)).toEqual(["first.sh", "second.sh", "third.sh"]);
+    expect(many.omittedFiles).toBe(1);
+    expect(many.overflow).toBeUndefined();
 
-    fs.writeFileSync(path.join(dir, "large.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "large.sh"), OVERSIZED_SOURCE);
     const large = inspectScripts("bash large.sh", { cwd: dir, maxChars: 0 });
-    expect(large.overflow).toMatch(/100[,_ ]?000/);
+    expectBudgetSkip(large.contents[0]);
+    expect(large.overflow).toBeUndefined();
 
     // Non-executed mentions still do not overflow at maxChars=0.
     expect(inspectScripts("echo a.sh b.sh c.sh d.sh", { cwd: dir, maxChars: 0 }).overflow).toBeUndefined();
@@ -2009,47 +2412,87 @@ describe("inspectScripts", () => {
       "missing",
     );
 
-    fs.writeFileSync(path.join(dir, "large.sh"), "x".repeat(100_001));
+    fs.writeFileSync(path.join(dir, "large.sh"), OVERSIZED_SOURCE);
     const large = inspectScripts("bash large.sh", { cwd: dir, maxChars: 0 });
-    expect(large.overflow).toMatch(/100[,_ ]?000/);
-    expect(large.contents[0].note).toContain("too large");
+    expect(large.overflow).toBeUndefined();
+    expectBudgetSkip(large.contents[0]);
   });
 
-  test("reports the default file-count overflow with a safe reason", () => {
-    const result = inspectScripts("bash first.sh; bash second.sh; bash third.sh; bash fourth.sh", { cwd: dir });
-    expect(result.detected).toBe(true);
-    expect(result.overflow).toMatch(/\b3\b/);
-    expect(result.overflow?.endsWith(".")).toBe(true);
-  });
+  test("dedupes repeated executions but counts identical names in different wrapper directories", () => {
+    fs.mkdirSync(path.join(dir, "sub"));
+    const sources = ["first.sh", "sub/first.sh", "second.sh", "third.sh"];
+    for (const source of sources) {
+      fs.writeFileSync(path.join(dir, source), `echo ${source}\n`);
+    }
+    const firstThree = [
+      "bash first.sh", "bash first.sh", "env -C sub bash first.sh", "env -C sub bash first.sh",
+      "bash second.sh",
+    ].join("; ");
+    const exact = inspectScripts(firstThree, { cwd: dir });
+    expect(exact.contents.map(({ content }) => content)).toEqual(
+      sources.slice(0, 3).map((source) => `echo ${source}\n`),
+    );
+    expect(exact.omittedFiles).toBeUndefined();
+    expect(exact.overflow).toBeUndefined();
 
-  test("honors an explicit file-count limit", () => {
-    const result = inspectScripts("bash first.sh; bash second.sh; bash third.sh", {
-      cwd: dir,
-      maxFiles: 2,
-    });
-    expect(result.overflow).toMatch(/\b2\b/);
-    expect(result.overflow?.endsWith(".")).toBe(true);
+    for (const [maxFiles, count] of [[undefined, 3], [2, 2], [0, 0]] as const) {
+      const result = inspectScripts(`${firstThree}; bash third.sh`, { cwd: dir, maxFiles });
+      expect(result.detected).toBe(true);
+      expect(result.executedPaths).toEqual(["first.sh", "second.sh", "third.sh"]);
+      expect(result.contents.map(({ content }) => content)).toEqual(
+        sources.slice(0, count).map((source) => `echo ${source}\n`),
+      );
+      expect(result.omittedFiles).toBe(sources.length - count);
+      expect(result.overflow).toBeUndefined();
+
+      const section = formatScriptSection(result);
+      expect(section).toContain("Incomplete script inspection");
+      expect(section).toMatch(new RegExp(`\\b${result.omittedFiles}\\b`));
+      expect(section).not.toContain("echo third.sh");
+      if (maxFiles === 0) expect(section).not.toContain("echo first.sh");
+    }
   });
 
   test("checks oversized files before opening them", () => {
     const file = path.join(dir, "unreadable.sh");
-    fs.writeFileSync(file, "x".repeat(100_001));
+    fs.writeFileSync(file, OVERSIZED_SOURCE);
     fs.chmodSync(file, 0);
     try {
       const result = inspectScripts("bash unreadable.sh", { cwd: dir });
-      expect(result.overflow).toMatch(/100[,_ ]?000/);
-      expect(result.overflow?.endsWith(".")).toBe(true);
+      expectBudgetSkip(result.contents[0]);
+      expect(result.overflow).toBeUndefined();
     } finally {
       fs.chmodSync(file, 0o600);
     }
   });
 
-  test("reports UTF-8 byte overflow even with a smaller prompt budget", () => {
-    fs.writeFileSync(path.join(dir, "large.sh"), "é".repeat(50_001));
-    const result = inspectScripts("bash large.sh", { cwd: dir, maxChars: 10 });
-    expect(result.overflow).toMatch(/100[,_ ]?000/);
-    expect(result.overflow?.endsWith(".")).toBe(true);
-    expect(result.contents[0].note).toContain("too large");
+  test("shares the UTF-8 byte budget across files, skipping a one-byte overage without consuming room", () => {
+    const first = "é".repeat(49_152);
+    const second = "b".repeat(SOURCE_BYTES - Buffer.byteLength(first));
+    const command = "bash first.sh; bash second.sh";
+    fs.writeFileSync(path.join(dir, "first.sh"), first);
+    fs.writeFileSync(path.join(dir, "second.sh"), second);
+    fs.writeFileSync(path.join(dir, "small.sh"), "echo small\n");
+
+    const exact = inspectScripts(command, { cwd: dir });
+    expect(exact.contents.map(({ content }) => content)).toEqual([first, second]);
+    expect(exact.overflow).toBeUndefined();
+    expect(formatScriptSection(exact)).not.toContain("Incomplete script inspection");
+
+    // The first file uses its full byte length even when its displayed content is truncated.
+    const hiddenPrefix = "SKIPPED_BODY";
+    fs.writeFileSync(path.join(dir, "second.sh"), hiddenPrefix + second.slice(hiddenPrefix.length) + "!");
+    for (const maxChars of [undefined, 20]) {
+      const over = inspectScripts(`${command}; bash small.sh`, { cwd: dir, maxChars });
+      expect(over.contents.map(({ path }) => path)).toEqual(["first.sh", "second.sh", "small.sh"]);
+      expectBudgetSkip(over.contents[1]);
+      expect(over.contents[2].content).toBe("echo small\n");
+      expect(over.overflow).toBeUndefined();
+      const section = formatScriptSection(over);
+      expect(section).toContain("Incomplete script inspection");
+      expect(section).toMatch(/budget|too large/i);
+      expect(section).not.toContain(hiddenPrefix);
+    }
   });
 
   test("does not follow a leaf symlink", () => {
@@ -2203,14 +2646,17 @@ describe("classifyEval", () => {
 
 describe("formatScriptSection", () => {
   test("yields an empty string when nothing was collected", () => {
-    expect(formatScriptSection([])).toBe("");
+    expect(formatScriptSection({ contents: [] })).toBe("");
   });
 
   test("fences each file's content under its path header", () => {
-    const section = formatScriptSection([
-      { path: "run.sh", content: "echo hello" },
-      { path: "missing.py", note: "missing" },
-    ]);
+    const section = formatScriptSection({
+      contents: [
+        { path: "run.sh", content: "echo hello" },
+        { path: "missing.py", note: "missing" },
+      ],
+    });
+    expect(section).toContain("Incomplete script inspection");
     expect(section).toContain("=== run.sh ===");
     expect(section).toContain("echo hello");
     expect(section).toContain("[content unavailable: missing]");
@@ -2219,9 +2665,10 @@ describe("formatScriptSection", () => {
   });
 
   test("does not claim contents follow for metadata-only entries", () => {
-    const section = formatScriptSection([
-      { path: "run.sh", note: "content omitted (maxChars is 0)" },
-    ]);
+    const section = formatScriptSection({
+      contents: [{ path: "run.sh", note: "content omitted (maxChars is 0)" }],
+    });
+    expect(section).toContain("Incomplete script inspection");
     expect(section).toContain("The command references script files.");
     expect(section).not.toContain("Their contents, snapshotted before the command ran, follow below");
     expect(section).toContain("[content unavailable: content omitted (maxChars is 0)]");
@@ -2229,7 +2676,7 @@ describe("formatScriptSection", () => {
   });
 
   test("header line is stable for prompt-building tests", () => {
-    const section = formatScriptSection([{ path: "x.sh", content: "ls" }] satisfies ScriptContent[]);
+    const section = formatScriptSection({ contents: [{ path: "x.sh", content: "ls" }] });
     expect(section).toContain("The command references script files.");
   });
 });

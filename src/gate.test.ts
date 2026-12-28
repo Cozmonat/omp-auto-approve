@@ -16,6 +16,7 @@ import { createI18n } from "./i18n";
 import { JudgeInvoker } from "./judge";
 import type { NativeJudge, NativeJudgmentRequest, NativeJudgmentResult, NativeLane } from "./native-judge";
 import { SessionContextGatherer } from "./context";
+import { SCRIPT_BYTE_BUDGET } from "./scripts";
 import type { AgentToolResult, ExtensionAPI, ExtensionCtx, LoggerLike } from "./types";
 
 const quietLogger: LoggerLike = { log: () => {} };
@@ -574,16 +575,16 @@ describe("BashGate", () => {
   });
 });
 
-describe("BashGate script analysis", () => {
-  /** A temp directory with the referenced script files. */
-  function makeScriptDir(files: Record<string, string>): { dir: string; cleanup: () => void } {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-approve-script-"));
-    for (const [name, body] of Object.entries(files)) {
-      fs.writeFileSync(path.join(dir, name), body);
-    }
-    return { dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+/** A temp directory with the referenced script files. */
+function makeScriptDir(files: Record<string, string>): { dir: string; cleanup: () => void } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-approve-script-"));
+  for (const [name, body] of Object.entries(files)) {
+    fs.writeFileSync(path.join(dir, name), body);
   }
+  return { dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
 
+describe("BashGate script analysis", () => {
   test("judge and deep prompts carry the referenced script's contents", async () => {
     const { dir, cleanup } = makeScriptDir({ "run.sh": "echo hello from script\n" });
     try {
@@ -636,6 +637,7 @@ describe("BashGate script analysis", () => {
       expect(calls).toHaveLength(1);
       expect(prompts).toHaveLength(1);
       expect(prompts[0]).toContain("[content unavailable: missing]");
+      expect(prompts[0]).toContain("Incomplete script inspection");
       await rig.dispose();
     } finally {
       cleanup();
@@ -705,6 +707,7 @@ describe("BashGate script analysis", () => {
       expect(rig.reviewModels).toEqual(["@tiny"]);
       expect(rig.prompts[0]).toContain("=== run.sh ===\nprintf");
       expect(rig.prompts[0]).toMatch(/truncated/i);
+      expect(rig.prompts[0]).toContain("Incomplete script inspection");
       expect(rig.prompts[0]).not.toContain("hidden_tail");
     } finally {
       cleanup();
@@ -712,59 +715,126 @@ describe("BashGate script analysis", () => {
     }
   });
 
-  const overflows: Array<{
-    name: string;
-    command: string;
-    files: Record<string, string>;
-    config: Record<string, unknown>;
-    limit: RegExp;
-  }> = [
-    {
-      name: "more than three distinct executed paths even with explicit judge routing",
-      command: "bash first.sh; bash second.sh; bash third.sh; bash fourth.sh",
-      files: { "first.sh": "printf first\n", "second.sh": "", "third.sh": "", "fourth.sh": "" },
-      config: { scriptReview: "judge" },
-      limit: /\b(?:3|three)\b/i,
-    },
-    {
-      name: "a file over 100000 UTF-8 bytes even with a smaller prompt budget",
-      command: "bash large.sh",
-      files: { "large.sh": "é".repeat(50_001) },
-      config: { scriptMaxChars: 10 },
-      limit: /100[,_ ]?000/,
-    },
-    {
-      name: "an oversized executed file even with scriptMaxChars=0",
-      command: "bash large.sh",
-      files: { "large.sh": "é".repeat(50_001) },
-      config: { scriptMaxChars: 0 },
-      limit: /100[,_ ]?000/,
-    },
-  ];
-  for (const scenario of overflows) {
-    test(`hard-blocks ${scenario.name} before any review or confirmation`, async () => {
-      const { dir, cleanup } = makeScriptDir(scenario.files);
-      const rig = makeScriptRig({ ...scenario.config, fallback: "ask", display: "off" });
+  for (const { name, replyText, blockReason } of [
+    { name: "low-risk allow", replyText: lowVerdict },
+    { name: "high-risk allow recommendation", replyText: '{"risk":"high","recommend":"allow"}', blockReason: "ai-risk" },
+    { name: "explicit deny at low risk", replyText: '{"risk":"low","recommend":"deny"}', blockReason: "ai-recommend" },
+    { name: "failed assessment", replyText: "not a verdict", blockReason: "fallback" },
+  ]) {
+    test(`reviews a byte-budget omission before applying the verdict: ${name}`, async () => {
+      const command = "bun test ./large.test.ts && printf 'done\\n'";
+      const { dir, cleanup } = makeScriptDir({
+        "large.test.ts": `OMITTED_SOURCE_HEAD\n${"é".repeat(SCRIPT_BYTE_BUDGET / 2)}\nOMITTED_SOURCE_TAIL`,
+      });
+      const rig = makeScriptRig({ escalation: "tiny", scriptMaxChars: 24, fallback: "ask" }, () => ({ replyText }));
       try {
-        const { ctx, calls, dialogs, notifications } = makeCtx({ cwd: dir, select: async () => 0 });
-        const result = await rig.gate.execute({ command: scenario.command }, undefined, undefined, ctx);
-        expect(result.isError).toBe(true);
-        expect(result.details).toMatchObject({
-          blocked: true, reason: expect.stringMatching(scenario.limit), executed: false,
-        });
-        expect(result.content[0].text).toMatch(scenario.limit);
-        expect(notifications).toEqual([{ msg: expect.stringMatching(scenario.limit), level: "warning" }]);
-        expect(rig.nativeResolutions()).toBe(0);
+        const { ctx, calls, dialogs } = makeCtx({ cwd: dir, select: async () => 0 });
+        const result = await rig.gate.execute({ command }, undefined, undefined, ctx);
         expect(rig.judgeModels).toEqual([]);
-        expect(rig.reviewModels).toEqual([]);
+        expect(rig.reviewModels).toEqual(["@tiny"]);
+        expect(rig.prompts).toHaveLength(1);
+        expect(rig.prompts[0]).toContain("Incomplete script inspection");
+        expect(rig.prompts[0]).toMatch(/\[content unavailable:[^\]]*(?:budget|bytes|size)/i);
+        expect(rig.prompts[0]).not.toContain("OMITTED_SOURCE_");
+        expect(rig.prompts[0].endsWith(`Command to analyze:\n${command}`)).toBe(true);
         expect(dialogs).toEqual([]);
-        expect(calls).toEqual([]);
+        if (blockReason) {
+          expect(result.isError).toBe(true);
+          expect(result.details).toMatchObject({ blocked: true, reason: blockReason, executed: false });
+          expect(calls).toEqual([]);
+        } else {
+          expect(result.content[0].text).toBe("delegated");
+          expect(calls.map((call) => call.params)).toEqual([{ command }]);
+        }
       } finally {
         cleanup();
         await rig.dispose();
       }
     });
   }
+
+  const cdCases: Array<{ invocation: string; files: Record<string, string> }> = [
+    {
+      invocation: "bun test ./first.test.ts ./second.test.ts",
+      files: { "first.test.ts": "PRIVATE_ORIGINAL_FIRST", "second.test.ts": "PRIVATE_ORIGINAL_SECOND" },
+    },
+    { invocation: "bash ./first.sh", files: { "first.sh": "PRIVATE_ORIGINAL_SHELL" } },
+  ];
+  for (const { invocation, files } of cdCases) {
+    test(`reviews ${invocation} after shell cd without reading files from the original directory`, async () => {
+      const command = `cd sub && ${invocation}`;
+      const { dir, cleanup } = makeScriptDir(files);
+      const rig = makeScriptRig();
+      try {
+        fs.mkdirSync(path.join(dir, "sub"));
+        const { ctx, calls } = makeCtx({ cwd: dir });
+        const result = await rig.gate.execute({ command }, undefined, undefined, ctx);
+        expect(result.content[0].text).toBe("delegated");
+        expect(calls.map((call) => call.params)).toEqual([{ command }]);
+        expect(rig.reviewModels).toEqual(["@tiny"]);
+        expect(rig.judgeModels).toEqual([]);
+        expect(rig.prompts).toHaveLength(1);
+        expect(rig.prompts[0]).toContain("Incomplete script inspection");
+        expect(rig.prompts[0]).not.toContain("PRIVATE_ORIGINAL_");
+        expect(rig.prompts[0].endsWith(`Command to analyze:\n${command}`)).toBe(true);
+      } finally {
+        cleanup();
+        await rig.dispose();
+      }
+    });
+  }
+
+  test("reviews an env split-string command without disclosing its Bun-shaped arguments as source", async () => {
+    const command = "env -S 'echo' bun test ./first.test.ts ./second.test.ts";
+    const { dir, cleanup } = makeScriptDir({
+      "first.test.ts": "PRIVATE_ORIGINAL_FIRST",
+      "second.test.ts": "PRIVATE_ORIGINAL_SECOND",
+    });
+    const rig = makeScriptRig({ scriptReview: "judge" });
+    try {
+      const { ctx, calls } = makeCtx({ cwd: dir });
+      const result = await rig.gate.execute({ command }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls.map((call) => call.params)).toEqual([{ command }]);
+      expect(rig.judgeModels).toEqual(["@judge"]);
+      expect(rig.reviewModels).toEqual([]);
+      expect(rig.prompts).toHaveLength(1);
+      expect(rig.prompts[0]).not.toContain("PRIVATE_ORIGINAL_");
+      expect(rig.prompts[0].endsWith(`Command to judge:\n${command}`)).toBe(true);
+    } finally {
+      cleanup();
+      await rig.dispose();
+    }
+  });
+
+  test("keeps fitting files on either side of a file that exceeds the remaining shared budget", async () => {
+    const command = "bash first.sh; bash skipped.sh; bash last.sh";
+    const first = `FIRST_SOURCE\n${"a".repeat(Math.floor(SCRIPT_BYTE_BUDGET / 2))}`;
+    const { dir, cleanup } = makeScriptDir({
+      "first.sh": first,
+      "skipped.sh": `SKIPPED_SOURCE\n${"b".repeat(Math.floor(SCRIPT_BYTE_BUDGET / 2))}`,
+      "last.sh": "LAST_SOURCE",
+    });
+    const rig = makeScriptRig({}, (model) => ({ replyText: model === "@tiny" ? highVerdict : lowVerdict }));
+    try {
+      const { ctx, calls } = makeCtx({ cwd: dir });
+      const result = await rig.gate.execute({ command }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls.map((call) => call.params)).toEqual([{ command }]);
+      expect(rig.reviewModels).toEqual(["@tiny", "@smol"]);
+      expect(rig.prompts).toHaveLength(2);
+      for (const prompt of rig.prompts) {
+        expect(prompt).toContain("Incomplete script inspection");
+        expect(prompt).toContain(first);
+        expect(prompt).toContain("=== last.sh ===\nLAST_SOURCE");
+        expect(prompt).not.toContain("SKIPPED_SOURCE");
+        expect(prompt.endsWith(`Command to analyze:\n${command}`)).toBe(true);
+      }
+    } finally {
+      cleanup();
+      await rig.dispose();
+    }
+  });
 
   test("scriptMaxChars=0 omits file contents but retains executed-script metadata", async () => {
     const { dir, cleanup } = makeScriptDir({ "run.sh": "echo unread_script\n" });
@@ -778,6 +848,7 @@ describe("BashGate script analysis", () => {
       expect(rig.reviewModels).toEqual(["@tiny"]);
       expect(rig.prompts[0]).toContain("=== run.sh ===");
       expect(rig.prompts[0]).toContain("content omitted (maxChars is 0)");
+      expect(rig.prompts[0]).toContain("Incomplete script inspection");
       expect(rig.prompts[0]).not.toContain("unread_script");
     } finally {
       cleanup();
@@ -785,31 +856,48 @@ describe("BashGate script analysis", () => {
     }
   });
 
-  test("scriptMaxChars=0 still enforces the executed-file count limit", async () => {
-    const { dir, cleanup } = makeScriptDir({
-      "first.sh": "", "second.sh": "", "third.sh": "", "fourth.sh": "",
+  for (const scriptMaxChars of [SCRIPT_BYTE_BUDGET, 0]) {
+    test(`chat judge sees the file-count omission with scriptMaxChars=${scriptMaxChars}`, async () => {
+      const command = "bash first.sh; bash second.sh; bash third.sh; bash fourth.sh; bash fifth.sh";
+      const { dir, cleanup } = makeScriptDir({
+        "first.sh": "FIRST_SOURCE", "second.sh": "", "third.sh": "THIRD_SOURCE",
+        "fourth.sh": "FOURTH_SOURCE", "fifth.sh": "FIFTH_SOURCE",
+      });
+      const rig = makeScriptRig({ scriptReview: "judge", scriptMaxChars });
+      try {
+        const { ctx, calls } = makeCtx({ cwd: dir });
+        const result = await rig.gate.execute({ command }, undefined, undefined, ctx);
+        expect(result.content[0].text).toBe("delegated");
+        expect(calls.map((call) => call.params)).toEqual([{ command }]);
+        expect(rig.judgeModels).toEqual(["@judge"]);
+        expect(rig.reviewModels).toEqual([]);
+        expect(rig.prompts).toHaveLength(1);
+        const prompt = rig.prompts[0];
+        expect(prompt).toContain("Incomplete script inspection");
+        expect(prompt).toMatch(/(?=[^\n]*\b2\b)[^\n]*(?:omitted|not inspected|not read)/i);
+        expect(prompt).toContain("=== third.sh ===");
+        expect(prompt).not.toContain("=== fourth.sh ===");
+        expect(prompt).not.toContain("=== fifth.sh ===");
+        expect(prompt).not.toContain("FOURTH_SOURCE");
+        expect(prompt).not.toContain("FIFTH_SOURCE");
+        if (scriptMaxChars === 0) {
+          expect(prompt).toContain("content omitted (maxChars is 0)");
+          expect(prompt).not.toContain("FIRST_SOURCE");
+          expect(prompt).not.toContain("THIRD_SOURCE");
+        } else {
+          expect(prompt).toContain("FIRST_SOURCE");
+          expect(prompt).toContain("=== third.sh ===\nTHIRD_SOURCE");
+        }
+        expect(prompt.endsWith(`Command to judge:\n${command}`)).toBe(true);
+      } finally {
+        cleanup();
+        await rig.dispose();
+      }
     });
-    const rig = makeScriptRig({ scriptMaxChars: 0, fallback: "ask", display: "off" });
-    try {
-      const { ctx, calls, dialogs } = makeCtx({ cwd: dir, select: async () => 0 });
-      const result = await rig.gate.execute(
-        { command: "bash first.sh; bash second.sh; bash third.sh; bash fourth.sh" },
-        undefined, undefined, ctx,
-      );
-      expect(result.isError).toBe(true);
-      expect(result.details).toMatchObject({ blocked: true, executed: false });
-      expect(rig.judgeModels).toEqual([]);
-      expect(rig.reviewModels).toEqual([]);
-      expect(dialogs).toEqual([]);
-      expect(calls).toEqual([]);
-    } finally {
-      cleanup();
-      await rig.dispose();
-    }
-  });
+  }
 
   test("non-executed path mentions are never read and never hard-block", async () => {
-    const { dir, cleanup } = makeScriptDir({ "foo.sh": "é".repeat(50_001) });
+    const { dir, cleanup } = makeScriptDir({ "foo.sh": "é".repeat(SCRIPT_BYTE_BUDGET / 2 + 1) });
     const rig = makeScriptRig({ fallback: "ask", display: "off" });
     try {
       const { ctx, calls } = makeCtx({ cwd: dir });
@@ -850,6 +938,7 @@ describe("BashGate script analysis", () => {
       expect(result.isError).toBe(true);
       expect(result.details).toMatchObject({ blocked: true, executed: false });
       expect(result.content[0].text).toContain("100000");
+      expect(overRig.nativeResolutions()).toBe(0);
       expect(overRig.judgeModels).toEqual([]);
       expect(overRig.reviewModels).toEqual([]);
       expect(dialogs).toEqual([]);
@@ -859,22 +948,21 @@ describe("BashGate script analysis", () => {
     }
   });
 
-  test("off skips script inspection and overflow for executed scripts", async () => {
+  test("off skips scanner overflow and executed-file inspection", async () => {
     const { dir, cleanup } = makeScriptDir({
       "first.sh": "", "second.sh": "", "third.sh": "", "fourth.sh": "",
     });
+    const command = `bash first.sh; bash second.sh; bash third.sh; bash fourth.sh; # ${"x".repeat(100_000)}`;
     const rig = makeScriptRig({ scriptReview: "off", fallback: "ask", display: "off" });
     try {
       const { ctx, calls, dialogs } = makeCtx({ cwd: dir, select: async () => 0 });
-      const result = await rig.gate.execute(
-        { command: "bash first.sh; bash second.sh; bash third.sh; bash fourth.sh" },
-        undefined, undefined, ctx,
-      );
+      const result = await rig.gate.execute({ command }, undefined, undefined, ctx);
       expect(result.content[0].text).toBe("delegated");
-      expect(calls).toHaveLength(1);
+      expect(calls.map((call) => call.params)).toEqual([{ command }]);
       expect(rig.judgeModels).toEqual(["@judge"]);
       expect(rig.reviewModels).toEqual([]);
       expect(rig.prompts[0]).not.toContain("references script files");
+      expect(rig.prompts[0]).not.toContain("Incomplete script inspection");
       expect(dialogs).toEqual([]);
     } finally {
       cleanup();
@@ -1346,8 +1434,7 @@ describe("script review diagnostics and incident regressions", () => {
   }
   function makeOversizedGateTest(dir: string): string {
     const sentinel = "OVERSIZED_GATE_TEST_SENTINEL";
-    fs.writeFileSync(path.join(dir, "gate.test.ts"), `${sentinel}\n`.repeat(10_001));
-    expect(fs.statSync(path.join(dir, "gate.test.ts")).size).toBeGreaterThan(100_000);
+    fs.writeFileSync(path.join(dir, "gate.test.ts"), `${sentinel}\n`.repeat(Math.ceil(SCRIPT_BYTE_BUDGET / sentinel.length)));
     return sentinel;
   }
 
@@ -2904,6 +2991,38 @@ describe("native judge tier", () => {
   const failing: NativeLane["judge"] = async () => {
     throw new Error("judgment: every judge candidate failed: HTTP 503");
   };
+
+  test("native judge and its fallback receive the same incomplete inspection", async () => {
+    const command = "bash absent.sh\nprintf ok";
+    const { dir, cleanup } = makeScriptDir({});
+    const { native, requests } = nativeJudge(failing);
+    const prompts: string[] = [];
+    const { factory, children, models } = recordingFactory({
+      replyText: lowVerdict,
+      onFrame: (f) => {
+        if (f.type === "prompt" && typeof f.message === "string") prompts.push(f.message);
+      },
+    });
+    const rig = makeRig(factory, children, { scriptReview: "judge", escalation: "tiny" }, undefined, BashGate, native);
+    try {
+      const { ctx, calls } = makeCtx({ cwd: dir });
+      const result = await rig.gate.execute({ command }, undefined, undefined, ctx);
+      expect(result.content[0].text).toBe("delegated");
+      expect(calls.map((call) => call.params)).toEqual([{ command }]);
+      expect(requests).toHaveLength(1);
+      const scripts = requests[0]?.state.scripts ?? "";
+      expect(requests[0]?.state.command).toBe(command);
+      expect(scripts).toContain("Incomplete script inspection");
+      expect(models).toEqual(["@tiny"]);
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain(scripts);
+      expect(prompts[0]).toContain("[content unavailable: missing]");
+      expect(prompts[0].endsWith(`Command to judge:\n${command}`)).toBe(true);
+    } finally {
+      cleanup();
+      await rig.dispose();
+    }
+  });
 
   for (const [escalation, expectedModels, allowed] of [
     ["judge", [], false],
