@@ -118,6 +118,15 @@ export interface ToolCallEvent {
   input: { command?: string; path?: string; [k: string]: unknown };
 }
 
+/** Dialog options forwarded to the host. `timeout` is deliberately absent:
+ *  OMP picks the highlighted option when a dialog times out. */
+interface DialogOptions {
+  /** Dismisses the dialog when the call is cancelled. */
+  signal?: AbortSignal;
+  /** Option highlighted on open (0-indexed). */
+  initialIndex?: number;
+}
+
 export interface ExtensionCtx {
   hasUI: boolean;
   cwd?: string;
@@ -131,10 +140,10 @@ export interface ExtensionCtx {
    *  chain by the native judge lane (native-judge.ts). */
   modelRegistry?: unknown;
   ui: {
-    confirm: (title: string, body: string) => Promise<boolean>;
+    confirm: (title: string, body: string, options?: DialogOptions) => Promise<boolean>;
     /** OMP's ui.select resolves with the chosen option's label (string), not
      *  a numeric index. In no-UI/headless contexts it resolves with undefined. */
-    select?: (title: string, choices: string[]) => Promise<string | number | undefined>;
+    select?: (title: string, choices: string[], options?: DialogOptions) => Promise<string | number | undefined>;
     setStatus: (id: string, text: string | undefined) => void;
     notify?: (msg: string, level: "info" | "warning") => void;
   };

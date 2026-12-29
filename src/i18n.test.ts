@@ -51,6 +51,55 @@ describe("locale parity", () => {
     }
   });
 
+  test("the overflow notice says the scanner limit was hit and that no AI reviewed the command", () => {
+    const en = createI18n("en").format("confirmOverflowNotice");
+    expect(en).toMatch(/scanner limit exceeded/i);
+    expect(en).toMatch(/no AI review/i);
+    // Scanner work and nesting can run out on short commands too.
+    expect(en).toMatch(/complex/i);
+    const zh = createI18n("zh").format("confirmOverflowNotice");
+    expect(zh).toContain("超出扫描器限制");
+    expect(zh).toContain("未进行任何 AI 审查");
+    expect(zh).toContain("复杂");
+  });
+
+  test("trusted dialog text stays on one line without markers or placeholders", () => {
+    for (const lang of ["en", "zh"] as const) {
+      const i18n = createI18n(lang);
+      const keys = i18n.keys().filter((key) => /^(confirm|reason)/.test(key) || key === "allowPrompt");
+      for (const key of keys) {
+        const text = i18n.format(key);
+        expect(text.trim()).not.toBe("");
+        // A line break, field marker or placeholder would break the framing
+        // that separates trusted rows from the reviewed operation.
+        expect(text).not.toMatch(/[\r\n▸]|\{\d+\}/);
+      }
+    }
+  });
+
+  test("dialog choices are distinct and name the matching decision in each locale", () => {
+    const decisions = { en: { allow: /allow/i, deny: /deny/i }, zh: { allow: /允许/, deny: /拒绝/ } };
+    for (const lang of ["en", "zh"] as const) {
+      const i18n = createI18n(lang);
+      const allow = i18n.format("confirmAllowChoice");
+      const deny = i18n.format("confirmDenyChoice");
+      // Swapped or identical labels would turn a refusal into consent.
+      expect(allow).toMatch(decisions[lang].allow);
+      expect(allow).not.toMatch(decisions[lang].deny);
+      expect(deny).toMatch(decisions[lang].deny);
+      expect(deny).not.toMatch(decisions[lang].allow);
+    }
+  });
+
+  test("the reviewing status never claims a judge model is involved", () => {
+    for (const lang of ["en", "zh"] as const) {
+      const i18n = createI18n(lang);
+      for (const key of ["analyzing", "analyzingEval"]) {
+        expect(i18n.format(key)).not.toMatch(/judge|model|AI|裁判|模型/i);
+      }
+    }
+  });
+
   test("script review help lists the public values and keeps escalation values unchanged", () => {
     const en = createI18n("en");
     expect(en.format("help")).toContain("script <off|judge|tiny|small>");

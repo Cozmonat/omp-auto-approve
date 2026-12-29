@@ -1817,18 +1817,56 @@ describe("inspectScripts", () => {
   });
 
   test("bounds total scanner work for short Bun test paths under a shared long wrapper cwd", () => {
-    const wrapperCwd = "foldername/".repeat(100);
-    const paths = Array.from({ length: 120 }, (_, index) => `./${index}.test.ts`);
+    // An absolute wrapper cwd is resolved without charging path work, and
+    // each distinct relative path then costs exactly cwd.length + 1. With
+    // a 999-character cwd and 70 paths the charged work is 70 * 1_000 =
+    // 70_000: past the 65_536 cap, but under the previous 100_000 cap, so
+    // this only overflows if the new aggregate bound is in force.
+    const wrapperCwd = `/${"a".repeat(998)}`;
+    const paths = Array.from({ length: 70 }, (_, index) => `./${index}.test.ts`);
     const command = `env -C ${wrapperCwd} bun test ${paths.join(" ")}`;
     // The command itself is small, but considering the wrapper cwd with each path is not.
     expect(command.length).toBeLessThan(4_000);
-    expect(wrapperCwd.length * paths.length).toBeGreaterThan(100_000);
+    expect(wrapperCwd.length).toBe(999);
+    expect((wrapperCwd.length + 1) * paths.length).toBe(70_000);
+    expect((wrapperCwd.length + 1) * paths.length).toBeGreaterThan(65_536);
     fs.writeFileSync(path.join(dir, "0.test.ts"), "// must not return a partial snapshot\n");
 
     const result = inspectScripts(command, { cwd: dir });
     expect(result.detected).toBe(true);
-    expect(result.overflow).toBeDefined();
+    expect(result.overflow).toBe(
+      "Script inspection exceeded the hard script input limit of 65536 characters.",
+    );
     expect(result.contents).toEqual([]);
+  });
+
+  test("aggregate path work at exactly the scanner bound does not overflow", () => {
+    // Same charge model: a 511-character absolute cwd costs 512 per path,
+    // so 128 paths total exactly 65_536. The 129th path is one charge
+    // past the bound and must overflow instead.
+    const wrapperCwd = `/${"a".repeat(510)}`;
+    const atBound = Array.from({ length: 128 }, (_, index) => `./${index}.test.ts`);
+    const atBoundCommand = `env -C ${wrapperCwd} bun test ${atBound.join(" ")}`;
+    expect(wrapperCwd.length).toBe(511);
+    expect((wrapperCwd.length + 1) * atBound.length).toBe(65_536);
+    expect(atBoundCommand.length).toBeLessThan(4_000);
+
+    const atBoundResult = inspectScripts(atBoundCommand, { cwd: dir });
+    expect(atBoundResult.detected).toBe(true);
+    expect(atBoundResult.overflow).toBeUndefined();
+    expect(atBoundResult.executedPaths).toEqual(atBound);
+    expect(atBoundResult.contents).toHaveLength(3);
+
+    const overBound = Array.from({ length: 129 }, (_, index) => `./${index}.test.ts`);
+    const overBoundResult = inspectScripts(
+      `env -C ${wrapperCwd} bun test ${overBound.join(" ")}`,
+      { cwd: dir },
+    );
+    expect(overBoundResult.detected).toBe(true);
+    expect(overBoundResult.overflow).toBe(
+      "Script inspection exceeded the hard script input limit of 65536 characters.",
+    );
+    expect(overBoundResult.contents).toEqual([]);
   });
 
   test("subcommand roles are resolved once for bun and deno", () => {
@@ -2307,7 +2345,7 @@ describe("inspectScripts", () => {
     const param = inspectScripts(nestedParam, { cwd: dir });
     expect(param.detected).toBe(true);
     expect(param.overflow).toBe(
-      "Script inspection exceeded the hard script input limit of 100000 characters.",
+      "Script inspection exceeded the hard script input limit of 65536 characters.",
     );
     expect(param.contents).toEqual([]);
 
@@ -2315,13 +2353,13 @@ describe("inspectScripts", () => {
     const heredoc = inspectScripts(nestedHeredoc, { cwd: dir });
     expect(heredoc.detected).toBe(true);
     expect(heredoc.overflow).toBe(
-      "Script inspection exceeded the hard script input limit of 100000 characters.",
+      "Script inspection exceeded the hard script input limit of 65536 characters.",
     );
     expect(heredoc.contents).toEqual([]);
 
     const deepSubst = "echo " + "$(".repeat(33) + "bash run.sh" + ")".repeat(33);
     expect(inspectScripts(deepSubst, { cwd: dir }).overflow).toBe(
-      "Script inspection exceeded the hard script input limit of 100000 characters.",
+      "Script inspection exceeded the hard script input limit of 65536 characters.",
     );
   });
 
@@ -2532,23 +2570,23 @@ describe("inspectScripts", () => {
   });
 
   test("classifies normally at the scanner bound and fails closed over it", () => {
-    const atBound = "echo " + "a".repeat(100_000 - 5);
-    expect(atBound.length).toBe(100_000);
+    const atBound = "echo " + "a".repeat(65_536 - 5);
+    expect(atBound.length).toBe(65_536);
     expect(inspectScripts(atBound, { cwd: dir }).detected).toBe(false);
     expect(inspectScripts(atBound, { cwd: dir }).overflow).toBeUndefined();
 
-    const atBoundExecuted = "bash run.sh # " + "x".repeat(100_000 - "bash run.sh # ".length);
-    expect(atBoundExecuted.length).toBe(100_000);
+    const atBoundExecuted = "bash run.sh # " + "x".repeat(65_536 - "bash run.sh # ".length);
+    expect(atBoundExecuted.length).toBe(65_536);
     const executed = inspectScripts(atBoundExecuted, { cwd: dir });
     expect(executed.detected).toBe(true);
     expect(executed.overflow).toBeUndefined();
 
-    const overBound = "echo " + "a".repeat(100_001 - 5);
-    expect(overBound.length).toBe(100_001);
+    const overBound = "echo " + "a".repeat(65_537 - 5);
+    expect(overBound.length).toBe(65_537);
     const over = inspectScripts(overBound, { cwd: dir });
     expect(over.detected).toBe(true);
     expect(over.contents).toEqual([]);
-    expect(over.overflow).toMatch(/100000/);
+    expect(over.overflow).toMatch(/65536/);
     expect(over.overflow?.endsWith(".")).toBe(true);
   });
 });

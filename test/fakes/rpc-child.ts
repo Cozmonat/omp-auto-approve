@@ -261,7 +261,13 @@ export class FakeRpcChild {
   pushFrame(frame: FakeFrame): void {
     queueMicrotask(() => {
       if (this.alive && !this.stdout.destroyed) {
-        this.stdout.write(JSON.stringify(frame) + "\n");
+        // OMP escapes U+2028/U+2029 as \uXXXX in JSONL frames: raw line
+        // separators would split the frame under Bun's readline.
+        const line = JSON.stringify(frame).replace(
+          /[\u2028\u2029]/g,
+          (ch) => (ch === "\u2028" ? "\\u2028" : "\\u2029"),
+        );
+        this.stdout.write(line + "\n");
       }
     });
   }

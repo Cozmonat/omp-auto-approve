@@ -1187,9 +1187,15 @@ export interface DeepAnalysisResult {
 }
 
 /** Independently review the same full subject and context up to the selected
- *  ceiling, stopping early when a tier clears it. Only the final permitted
- *  tier's assessment may authorize a dialog; missing output fails closed.
- *  Script review can start at smol, but never above the ceiling. */
+ *  ceiling, stopping early when a tier clears it. Only the terminal
+ *  (`final`) assessment controls allow/block and, with a nonblank summary,
+ *  a summary-only confirmation dialog; a terminal assessment without a
+ *  usable summary still permits a local full-operation confirmation under
+ *  the fallback policy, while `evidence` never authorizes either. Missing
+ *  output never auto-approves or forces a block: the caller applies the
+ *  configured `fallback` (interactive `ask` offers a one-time Allow/Deny
+ *  dialog; otherwise the operation is denied). Script review can start at
+ *  smol, but never above the ceiling. */
 export async function runDeepAnalysis(
   invoker: JudgeInvoker,
   command: string,
@@ -1244,7 +1250,8 @@ export async function runDeepAnalysis(
       if (i === models.length - 1) {
         // Terminal assessment. A usable verdict supersedes earlier flagged
         // evidence; an unparseable terminal reply keeps that evidence for
-        // denial diagnostics while `final` fails closed on verdict: null.
+        // denial diagnostics while `final` has verdict: null and the
+        // caller applies `fallback` rather than auto-approving or blocking.
         return { final: assessment, evidence: verdict === null ? evidence : null };
       }
       // Earlier flagged tier: retain only a parseable verdict as evidence,
@@ -1292,7 +1299,11 @@ export type JudgeFallbackResult = JudgeFallback | JudgeFallbackAbort | null;
  *  only a silent judge). Re-runs the judge's own prompt and JSON verdict
  *  contract on the permitted review tiers; the first candidate that
  *  yields a parseable verdict wins. Returns null when no candidate does
- *  — the caller keeps the original unusable outcome and fails closed.
+ *  — the caller keeps the original unusable outcome and applies the
+ *  configured `fallback` (interactive `ask` offers a one-time Allow/Deny
+ *  dialog; otherwise the operation is denied). The first usable verdict
+ *  wins; only when no candidate yields one does the caller keep the
+ *  original unusable outcome.
  *  `opts.script` carries the referenced-script
  *  contents section, built once by the caller and reused by every
  *  candidate model. An abort-category outcome stops the chain and is

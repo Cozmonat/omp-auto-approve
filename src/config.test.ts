@@ -41,7 +41,7 @@ describe("defaults", () => {
     }
   });
 
-  test("script review defaults to tiny with a 100000-character script budget", () => {
+  test("script review defaults to tiny with a 196_608-character scriptMaxChars budget", () => {
     const env = isolatedHome();
     try {
       const store = new ConfigStore(undefined, env.agent, env.home, env.cwd);

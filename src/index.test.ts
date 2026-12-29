@@ -364,7 +364,7 @@ describe("/auto-approve handler", () => {
 
     let { ctx, messages } = makeCommandCtx();
     await runCommand(modeManager, cmd.handler, "fallback ask", ctx);
-    expect(messages).toEqual(["fallback policy set to ask."]);
+    expect(messages).toEqual([t.format("fallbackSwitched", "ask")]);
     expect(fs.readFileSync(path.join(configDir, "auto-approve.json"), "utf-8")).toContain('"fallback": "ask"');
     expect(new ConfigStore(quietLogger, configDir, configDir, configDir).config.fallback).toBe("ask");
 
@@ -381,12 +381,12 @@ describe("/auto-approve handler", () => {
 
     let { ctx, messages } = makeCommandCtx();
     await runCommand(modeManager, cmd.handler, "fallback", ctx);
-    expect(messages).toEqual(["fallback policy: block"]); // default
+    expect(messages).toEqual([t.format("fallbackStatus", "block")]); // default
 
     modeManager.setFallback("ask");
     ({ ctx, messages } = makeCommandCtx());
     await runCommand(modeManager, cmd.handler, "fallback", ctx);
-    expect(messages).toEqual(["fallback policy: ask"]);
+    expect(messages).toEqual([t.format("fallbackStatus", "ask")]);
   });
 
   test("bare display reports the current display mode", async () => {
@@ -502,6 +502,15 @@ describe("completion provider", () => {
     expect(provider("fallback nope")).toBeNull();
   });
 
+  test("fallback descriptions state ask-once/no-UI and block-without-prompt", () => {
+    const ask = createI18n("en").format("cmdFallbackAskDescription").toLowerCase();
+    const block = createI18n("en").format("cmdFallbackBlockDescription").toLowerCase();
+    expect(ask).toContain("allow once");
+    expect(ask).toContain("no ui");
+    expect(block).toContain("block");
+    expect(block).not.toContain("prompt");
+  });
+
   test("two-word prefixes that are not display/risk return null", () => {
     const provider = createAutoApproveCompletionProvider(t);
     expect(provider("on extra")).toBeNull();
@@ -546,7 +555,8 @@ describe("AutoApprove factory", () => {
     } as unknown as ExtensionAPI;
 
     // No host binary: host resolution fails and the plugin must still
-    // register (judge then fails closed per call).
+    // register (subprocess review is then unavailable and the configured
+    // fallback applies when no reviewer clears an operation).
     const plugin = new AutoApprove(pi, {
       logger: quietLogger,
       i18n: t,
@@ -573,6 +583,11 @@ describe("AutoApprove factory", () => {
     expect(guidance).toContain("stdout, stderr (including errors), and eval return values");
     expect(guidance).toContain("redact sensitive values before they reach tool results");
     expect(guidance.split("Before running a call,")).toHaveLength(2);
+    // Assessment failures need a one-time interactive Allow and are
+    // not unsafety verdicts; scanner overflow follows the same policy.
+    expect(guidance).toContain("explicit one-time user approval in interactive ask mode");
+    expect(guidance).toContain("Shell scanner overflow uses the same policy without AI review.");
+    expect(guidance).toContain("Headless sessions cannot obtain an approval dialog, so a denial there is final.");
     expect(hostSections).toEqual(["Host system instructions", "Host session instructions"]);
     expect(arrayResult?.systemPrompt).toEqual([...hostSections, guidance]);
     expect((await start({ systemPrompt: hostText }, ctx))?.systemPrompt).toBe(`${hostText}\n\n${guidance}`);

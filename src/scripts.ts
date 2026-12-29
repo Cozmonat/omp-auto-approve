@@ -9,7 +9,10 @@
  * alone is not a hard block: an unknown or otherwise uncertain construct
  * marks the command detected for script-like review. Scanner exhaustion
  * is different: it returns a fixed overflow reason, which the gate
- * hard-blocks before review instead of guessing. Bare path mentions
+ * resolves locally before review instead of guessing — the gate applies
+ * the fallback policy (block, or a one-time interactive Allow/Deny
+ * dialog with no reviewer involved) and never sends the command to a
+ * reviewer. Bare path mentions
  * (echo/cp/cat/… arguments, quoted strings, comments, quoted heredoc
  * bodies) are collected as non-executed references only: they are never
  * read and never trigger script entry or hard-limit overflows. Unquoted
@@ -39,10 +42,10 @@ export const SCRIPT_BYTE_BUDGET = 65_536 * MAX_SCRIPT_FILES;
 /**
  * Fixed scanner budget. Commands at exactly this length are classified
  * normally; longer commands cannot be scanned within the budget, so
- * inspectScripts fails closed with a fixed overflow reason instead of
- * guessing (never non-executed).
+ * inspectScripts returns a fixed overflow reason instead of guessing
+ * (never non-executed) and the gate resolves it locally, without review.
  */
-const SCANNER_MAX_CHARS = 100_000;
+const SCANNER_MAX_CHARS = 65_536;
 /** Fixed overflow reason for scanner exhaustion; no command/path payload. */
 const SCANNER_OVERFLOW_REASON =
   `Script inspection exceeded the hard script input limit of ${SCANNER_MAX_CHARS} characters.`;

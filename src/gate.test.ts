@@ -17,10 +17,15 @@ import { JudgeInvoker } from "./judge";
 import type { NativeJudge, NativeJudgmentRequest, NativeJudgmentResult, NativeLane } from "./native-judge";
 import { SessionContextGatherer } from "./context";
 import { SCRIPT_BYTE_BUDGET } from "./scripts";
-import type { AgentToolResult, ExtensionAPI, ExtensionCtx, LoggerLike } from "./types";
+import type { AgentToolResult, ExtensionAPI, ExtensionCtx, JudgeOutcome, LoggerLike } from "./types";
 
 const quietLogger: LoggerLike = { log: () => {} };
 const t = createI18n("en");
+
+function capturedLogger(): { logs: string[]; logger: LoggerLike } {
+  const logs: string[] = [];
+  return { logs, logger: { log: (message: string) => logs.push(message) } };
+}
 
 interface DelegateCall {
   params: Record<string, unknown>;
@@ -41,6 +46,13 @@ function pushUpdates(updates: string[], u: Update): void {
   }
 }
 
+interface Dialog {
+  title: string;
+  body: string;
+  choices?: string[];
+  options?: { signal?: AbortSignal; initialIndex?: number; timeout?: number };
+}
+
 function makeCtx(
   opts: {
     hasUI?: boolean;
@@ -54,13 +66,13 @@ function makeCtx(
   ctx: ExtensionCtx;
   calls: DelegateCall[];
   notifications: Array<{ msg: string; level: string }>;
-  dialogs: Array<{ title: string; body: string; choices?: string[] }>;
+  dialogs: Dialog[];
   statuses: Array<{ id: string; text: string | undefined }>;
   scheduled: Array<() => void>;
 } {
   const calls: DelegateCall[] = [];
   const notifications: Array<{ msg: string; level: string }> = [];
-  const dialogs: Array<{ title: string; body: string; choices?: string[] }> = [];
+  const dialogs: Dialog[] = [];
   const statuses: Array<{ id: string; text: string | undefined }> = [];
   const scheduled: Array<() => void> = [];
   const raw = {
@@ -72,15 +84,13 @@ function makeCtx(
       return 0;
     },
     ui: {
-      confirm:
-        opts.confirm
-          ?? (async (title: string, body: string) => {
-            dialogs.push({ title, body });
-            return false;
-          }),
+      confirm: async (title: string, body: string, options?: Dialog["options"]) => {
+        dialogs.push({ title, body, options });
+        return opts.confirm ? opts.confirm(title, body) : false;
+      },
       select: opts.select
-        ? (title: string, choices: string[]) => {
-            dialogs.push({ title, body: title, choices });
+        ? (title: string, choices: string[], options?: Dialog["options"]) => {
+            dialogs.push({ title, body: title, choices, options });
             return opts.select!(title, choices);
           }
         : undefined,
@@ -106,6 +116,7 @@ interface Rig {
   store: ConfigStore;
   children: FakeRpcChild[];
   deepChildren: FakeRpcChild[];
+  invoker: JudgeInvoker;
   deepInvoker: JudgeInvoker;
   dispose: () => Promise<void>;
 }
@@ -121,6 +132,7 @@ function makeRig(
   Gate: new (deps: ToolGateDeps) => ToolGate = BashGate,
   nativeJudge: NativeJudge = chatOnly,
   logger: LoggerLike = quietLogger,
+  i18n: ToolGateDeps["i18n"] = t,
 ): Rig {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "auto-approve-gate-"));
   const agentDir = path.join(tmp, "agent");
@@ -149,7 +161,7 @@ function makeRig(
   const gate = new Gate({
     config: store,
     contextGatherer: new SessionContextGatherer(quietLogger),
-    i18n: t,
+    i18n,
     logger,
     invoker,
     deepInvoker,
@@ -160,6 +172,7 @@ function makeRig(
     store,
     children,
     deepChildren,
+    invoker,
     deepInvoker,
     dispose: async () => {
       await invoker.dispose();
@@ -178,6 +191,7 @@ function makeScriptRig(
   review: (model: string) => ConstructorParameters<typeof FakeRpcChild>[0] = () => ({ replyText: lowVerdict }),
   Gate: new (deps: ToolGateDeps) => ToolGate = BashGate,
   logger: LoggerLike = quietLogger,
+  i18n: ToolGateDeps["i18n"] = t,
 ) {
   const judgeModels: string[] = [];
   const reviewModels: string[] = [];
@@ -204,6 +218,7 @@ function makeScriptRig(
     Gate,
     { resolve: async () => { nativeResolutions++; return undefined; } },
     logger,
+    i18n,
   );
   return { ...rig, judgeModels, reviewModels, prompts, nativeResolutions: () => nativeResolutions };
 }
@@ -219,6 +234,40 @@ function stubDeepAbort(rig: Rig, seen: string[]): void {
       ? { kind: "error", reason: "aborted by signal", category: "abort" }
       : { kind: "text", text: lowVerdict };
   }) as typeof rig.deepInvoker.promptWithOutcome;
+}
+
+function normalizeHex(value: string): string {
+  return value.replace(/\\u([\da-f]{4})/gi, (_, digits: string) => `\\u${digits.toLowerCase()}`);
+}
+
+function heading(body: string, label: string): string {
+  const matches = body.split("\n").filter((line) => line.startsWith("▸") && line.slice(1).trimStart().startsWith(label));
+  expect(matches).toHaveLength(1);
+  return matches[0];
+}
+
+function expectFullDialog(dialogs: Dialog[], subject: string, reason: string, locale = t, code = false): string {
+  expect(dialogs).toHaveLength(1);
+  const body = normalizeHex(dialogs[0].body);
+  const label = heading(body, locale.format(code ? "confirmCodeLabel" : "confirmCommandLabel"));
+  const prompt = heading(body, locale.format("allowPrompt"));
+  expect(body.indexOf(heading(body, locale.format("confirmCwdLabel")))).toBeLessThan(body.indexOf(label));
+  const reasonLines = body.split("\n").filter((line) => line.startsWith("▸") && line.includes(locale.format(reason)));
+  expect(reasonLines).toHaveLength(1);
+  expect(body.indexOf(reasonLines[0])).toBeLessThan(body.indexOf(prompt));
+  expect(body.split("\n").some((line) => line.startsWith("▸") && line.includes(locale.format("confirmSummaryLabel")))).toBe(false);
+  const framed = normalizeHex(subject).split("\n").map((line) => `| ${line}`);
+  expect(body.split("\n").filter((line) => line.startsWith("| "))).toEqual(framed);
+  expect(body.indexOf(framed[0])).toBeGreaterThan(body.indexOf(label));
+  expect(body.lastIndexOf(framed.at(-1)!)).toBeLessThan(body.indexOf(prompt));
+  return body;
+}
+
+function expectUserDenied(result: AgentToolResult, calls: DelegateCall[], locale = t): void {
+  expect(result.isError).toBe(true);
+  expect(result.details).toMatchObject({ blocked: true, executed: false, reason: "user-denied" });
+  expect(result.content[0].text).toBe(locale.format("deniedUserDenied"));
+  expect(calls).toEqual([]);
 }
 
 describe("BashGate", () => {
@@ -258,7 +307,7 @@ describe("BashGate", () => {
     const approval = statuses.find((s) => s.text?.includes("approved"));
     expect(approval).toBeDefined();
     const seq = statuses.filter((s) => s.id === approval!.id).map((s) => s.text);
-    expect(seq[0]).toContain("Reviewing command");
+    expect(seq[0]).toBe(t.format("analyzing"));
     expect(seq[1]).toBe(approval!.text);
     expect(scheduled.length).toBeGreaterThan(0);
     for (const fn of scheduled) fn();
@@ -301,7 +350,7 @@ describe("BashGate", () => {
     expect(result.content[0].text.length).toBeGreaterThan(0);
     // The analyzing status is cleared on the blocked path, and no approval
     // marker is shown.
-    expect(statuses[0]?.text).toContain("Reviewing command");
+    expect(statuses[0]?.text).toBe(t.format("analyzing"));
     expect(statuses.some((s) => s.id === statuses[0]?.id && s.text === undefined)).toBe(true);
     expect(statuses.some((s) => s.text?.includes("approved"))).toBe(false);
     expect(notifications.some((n) => n.level === "warning")).toBe(true);
@@ -418,11 +467,14 @@ describe("BashGate", () => {
 
   test("missing ctx.invokeTool produces a structured error", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: lowVerdict }], {});
-    const rig = makeRig(factory, children);
-    const { ctx, calls } = makeCtx();
+    const rig = makeRig(factory, children, { fallback: "ask" });
+    const { ctx, calls, dialogs } = makeCtx();
     delete ctx.invokeTool;
     const result = await rig.gate.execute({ command: "ls" }, undefined, undefined, ctx);
     expect(result.isError).toBe(true);
+    expect(result.details).toEqual({ error: "invokeTool-unavailable" });
+    expect(dialogs).toEqual([]);
+    expect(children).toEqual([]);
     expect(calls).toHaveLength(0);
     await rig.dispose();
   });
@@ -726,7 +778,7 @@ describe("BashGate script analysis", () => {
       const { dir, cleanup } = makeScriptDir({
         "large.test.ts": `OMITTED_SOURCE_HEAD\n${"é".repeat(SCRIPT_BYTE_BUDGET / 2)}\nOMITTED_SOURCE_TAIL`,
       });
-      const rig = makeScriptRig({ escalation: "tiny", scriptMaxChars: 24, fallback: "ask" }, () => ({ replyText }));
+      const rig = makeScriptRig({ escalation: "tiny", scriptMaxChars: 24, fallback: "block" }, () => ({ replyText }));
       try {
         const { ctx, calls, dialogs } = makeCtx({ cwd: dir, select: async () => 0 });
         const result = await rig.gate.execute({ command }, undefined, undefined, ctx);
@@ -836,6 +888,25 @@ describe("BashGate script analysis", () => {
     }
   });
 
+  test("incomplete file evidence still requires a terminal review before asking", async () => {
+    const { dir, cleanup } = makeScriptDir({
+      "large.sh": "x".repeat(SCRIPT_BYTE_BUDGET + 1), "b.sh": "echo second", "c.sh": "", "d.sh": "",
+    });
+    const command = "bash large.sh; bash b.sh; bash c.sh; bash d.sh";
+    const rig = makeScriptRig({ fallback: "ask", scriptMaxChars: 4, escalation: "tiny" }, () => ({ replyText: highVerdict }));
+    try {
+      const { ctx, calls, dialogs } = makeCtx({ cwd: dir });
+      const result = await rig.gate.execute({ command }, undefined, undefined, ctx);
+      expectUserDenied(result, calls);
+      expect(rig.reviewModels).toEqual(["@tiny"]);
+      expect(rig.prompts[0]).toContain("Incomplete script inspection");
+      expect(expectFullDialog(dialogs, command, "reasonDeny")).not.toContain(t.format("confirmOverflowNotice"));
+    } finally {
+      await rig.dispose();
+      cleanup();
+    }
+  });
+
   test("scriptMaxChars=0 omits file contents but retains executed-script metadata", async () => {
     const { dir, cleanup } = makeScriptDir({ "run.sh": "echo unread_script\n" });
     const rig = makeScriptRig({ scriptMaxChars: 0 });
@@ -917,9 +988,9 @@ describe("BashGate script analysis", () => {
     }
   });
 
-  test("a command at the scanner bound is classified; one past it fails closed", async () => {
-    const atBound = `printf ${"x".repeat(99_993)}`;
-    expect(atBound).toHaveLength(100_000);
+  test("a command at the scanner bound is classified and delegated on clear", async () => {
+    const atBound = `printf ${"x".repeat(65_529)}`;
+    expect(atBound).toHaveLength(65_536);
     const rig = makeScriptRig();
     try {
       const { ctx, calls } = makeCtx();
@@ -930,29 +1001,13 @@ describe("BashGate script analysis", () => {
     } finally {
       await rig.dispose();
     }
-    const overBound = `printf ${"x".repeat(100_000)}`;
-    const overRig = makeScriptRig({ fallback: "ask", display: "off" });
-    try {
-      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
-      const result = await overRig.gate.execute({ command: overBound }, undefined, undefined, ctx);
-      expect(result.isError).toBe(true);
-      expect(result.details).toMatchObject({ blocked: true, executed: false });
-      expect(result.content[0].text).toContain("100000");
-      expect(overRig.nativeResolutions()).toBe(0);
-      expect(overRig.judgeModels).toEqual([]);
-      expect(overRig.reviewModels).toEqual([]);
-      expect(dialogs).toEqual([]);
-      expect(calls).toEqual([]);
-    } finally {
-      await overRig.dispose();
-    }
   });
 
   test("off skips scanner overflow and executed-file inspection", async () => {
     const { dir, cleanup } = makeScriptDir({
       "first.sh": "", "second.sh": "", "third.sh": "", "fourth.sh": "",
     });
-    const command = `bash first.sh; bash second.sh; bash third.sh; bash fourth.sh; # ${"x".repeat(100_000)}`;
+    const command = `bash first.sh; bash second.sh; bash third.sh; bash fourth.sh; # ${"x".repeat(65_536)}`;
     const rig = makeScriptRig({ scriptReview: "off", fallback: "ask", display: "off" });
     try {
       const { ctx, calls, dialogs } = makeCtx({ cwd: dir, select: async () => 0 });
@@ -1228,8 +1283,8 @@ describe("script review routing", () => {
     });
   }
 
-  test("an unusable direct small does not fall back to tiny or judge or authorize a dialog", async () => {
-    const rig = makeScriptRig({ scriptReview: "small", fallback: "ask" },
+  test("block: an unusable direct small does not fall back to tiny or judge or open a dialog", async () => {
+    const rig = makeScriptRig({ scriptReview: "small", fallback: "block" },
       (model) => model === "@smol" ? { replyText: "unusable answer" } : { replyText: lowVerdict });
     try {
       const { ctx, calls, dialogs, notifications } = makeCtx({ select: async () => 0 });
@@ -1248,7 +1303,7 @@ describe("script review routing", () => {
     }
   });
 
-  test("confirmation can use only a usable verdict at the terminal direct review tier", async () => {
+  test("a silent terminal direct tier requires the command instead of an earlier summary", async () => {
     const tiny = '{"risk":"high","summary":"tiny-only finding"}';
     for (const replyText of ['{"risk":"high","summary":"smol-only finding"}', null]) {
       const rig = makeScriptRig({ fallback: "ask" },
@@ -1263,10 +1318,9 @@ describe("script review routing", () => {
           expect(dialogs[0]?.body).toContain("smol-only finding");
           expect(dialogs[0]?.body).not.toContain("tiny-only finding");
         } else {
-          expect(result.isError).toBe(true);
-          expect(result.content[0].text).not.toContain("tiny-only finding");
-          expect(calls).toEqual([]);
-          expect(dialogs).toEqual([]);
+          expect(result.content[0].text).toBe("delegated");
+          expect(calls.map((call) => call.params)).toEqual([{ command: "node -e '0'" }]);
+          expect(expectFullDialog(dialogs, "node -e '0'", "reasonTerminalReviewUnavailable")).not.toContain("tiny-only finding");
         }
         expect(rig.reviewModels).toEqual(["@tiny", "@smol"]);
       } finally {
@@ -1281,13 +1335,12 @@ describe("script review routing", () => {
         ? { replyText: '{"risk":"high","summary":"tiny-only finding"}' }
         : { dead: true });
     try {
-      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 1 });
       const result = await rig.gate.execute({ command: "node -e '0'" }, undefined, undefined, ctx);
       expect(result.isError).toBe(true);
-      expect(result.details).toMatchObject({ blocked: true, executed: false, deepModel: "@tiny" });
-      expect(result.content[0].text).not.toContain("tiny-only finding");
-      expect(calls).toEqual([]);
-      expect(dialogs).toEqual([]);
+      expectUserDenied(result, calls);
+      expect(result.details).toMatchObject({ deepModel: "@tiny" });
+      expect(expectFullDialog(dialogs, "node -e '0'", "reasonTerminalReviewUnavailable")).not.toContain("tiny-only finding");
       expect(rig.reviewModels).toEqual(["@tiny", "@smol"]);
     } finally {
       await rig.dispose();
@@ -1300,14 +1353,14 @@ describe("script review routing", () => {
         ? { replyText: '{"risk":"high","summary":"tiny-only finding"}' }
         : { replyText: "unusable answer" });
     try {
-      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 1 });
       const result = await rig.gate.execute({ command: "node -e '0'" }, undefined, undefined, ctx);
       expect(result.isError).toBe(true);
       expect(result.details).toMatchObject({ blocked: true, executed: false, deepModel: "@smol" });
-      expect(result.content[0].text).not.toContain("tiny-only finding");
-      expect(result.content[0].text).not.toContain("unusable answer");
-      expect(calls).toEqual([]);
-      expect(dialogs).toEqual([]);
+      expectUserDenied(result, calls);
+      const body = expectFullDialog(dialogs, "node -e '0'", "reasonNoVerdict");
+      expect(body).not.toContain("tiny-only finding");
+      expect(body).not.toContain("unusable answer");
       expect(rig.reviewModels).toEqual(["@tiny", "@smol"]);
     } finally {
       await rig.dispose();
@@ -1317,13 +1370,13 @@ describe("script review routing", () => {
   test("an all-dead direct small chain has no final or evidence diagnostics", async () => {
     const rig = makeScriptRig({ scriptReview: "small", fallback: "ask" }, () => ({ dead: true }));
     try {
-      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 1 });
       const result = await rig.gate.execute({ command: "node -e '0'" }, undefined, undefined, ctx);
       expect(result.isError).toBe(true);
       expect(result.details).toMatchObject({ blocked: true, executed: false });
       expect(result.details).not.toHaveProperty("deepModel");
-      expect(calls).toEqual([]);
-      expect(dialogs).toEqual([]);
+      expectUserDenied(result, calls);
+      expectFullDialog(dialogs, "node -e '0'", "reasonTerminalReviewUnavailable");
       expect(rig.reviewModels).toEqual(["@smol"]);
     } finally {
       await rig.dispose();
@@ -1419,10 +1472,6 @@ describe("script review routing", () => {
 });
 
 describe("script review diagnostics and incident regressions", () => {
-  function capturedLogger(): { logs: string[]; logger: LoggerLike } {
-    const logs: string[] = [];
-    return { logs, logger: { log: (message: string) => logs.push(message) } };
-  }
   function sourceDiagnostics(logs: string[]): string[] {
     return logs.filter((line) => line.includes("script review: source="));
   }
@@ -1665,7 +1714,7 @@ describe("script review diagnostics and incident regressions", () => {
 
   test("retained evidence after unavailable @smol is logged only as model and enums", async () => {
     const { logs, logger } = capturedLogger();
-    const rig = makeScriptRig({ fallback: "ask" }, (model) => model === "@tiny"
+    const rig = makeScriptRig({ fallback: "block" }, (model) => model === "@tiny"
       ? { replyText: '{"risk":"high","recommend":"deny","summary":"TINY_SECRET_SUMMARY"}' }
       : { dead: true }, BashGate, logger);
     try {
@@ -1689,7 +1738,7 @@ describe("script review diagnostics and incident regressions", () => {
 
   test("retained evidence after unparseable @smol is logged only as model and enums", async () => {
     const { logs, logger } = capturedLogger();
-    const rig = makeScriptRig({ fallback: "ask" }, (model) => model === "@tiny"
+    const rig = makeScriptRig({ fallback: "block" }, (model) => model === "@tiny"
       ? { replyText: '{"risk":"high","recommend":"deny","summary":"TINY_SECRET_SUMMARY"}' }
       : { replyText: "UNPARSEABLE_SECRET_TEXT" }, BashGate, logger);
     try {
@@ -1716,7 +1765,7 @@ describe("script review diagnostics and incident regressions", () => {
   test("retained evidence after a judge-first @tiny flag is logged only as model and enums", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
     const { logs, logger } = capturedLogger();
-    const rig = makeRig(factory, children, { fallback: "ask", scriptReview: "judge" },
+    const rig = makeRig(factory, children, { fallback: "block", scriptReview: "judge" },
       (model) => new FakeRpcChild(model === "@tiny"
         ? { replyText: '{"risk":"high","recommend":"deny","summary":"JUDGE_FIRST_TINY_SECRET"}' }
         : { dead: true }), BashGate, chatOnly, logger);
@@ -1803,6 +1852,495 @@ describe("script review diagnostics and incident regressions", () => {
   });
 });
 
+const overBound = `printf ${"x".repeat(65_530)}`;
+const overflowReason = "Script inspection exceeded the hard script input limit of 65536 characters.";
+
+/** Count history retrieval independently of sent prompts. */
+function localReview(config: Record<string, unknown>, locale = t) {
+  const { logs, logger } = capturedLogger();
+  const rig = makeScriptRig({ display: "both", ...config }, () => ({ replyText: highVerdict }), BashGate, logger, locale);
+  let reads = 0;
+  const history = () => { reads++; return []; };
+  return {
+    rig,
+    sessionManager: { getBranch: history, getEntries: history },
+    expectLocal(...surfaces: unknown[]) {
+      expect(reads).toBe(0);
+      expect(rig.nativeResolutions()).toBe(0);
+      expect(rig.judgeModels).toEqual([]);
+      expect(rig.reviewModels).toEqual([]);
+      expect(rig.prompts).toEqual([]);
+      expect(JSON.stringify([logs, ...surfaces])).not.toMatch(/SECRET_|x{64}|\.test\.ts|run\.sh|@judge|@tiny|@smol/);
+    },
+  };
+}
+
+describe("scanner exhaustion stays local", () => {
+  const paths = Array.from({ length: 70 }, (_, i) => `./${i}.test.ts`);
+  for (const [name, command, scriptReview] of [
+    ["length", overBound, "tiny"],
+    ["UTF-16 length", `printf ${"x".repeat(65_528)}\u{10000}`, "small"],
+    ["aggregate work", `env -C /${"a".repeat(998)} bun test ${paths.join(" ")}`, "tiny"],
+    ["nesting", `echo ${"$(".repeat(33)}bash run.sh${")".repeat(33)}`, "small"],
+  ]) {
+    for (const [fallback, hasUI] of [[undefined, true], ["block", true], ["block", false], ["ask", false], ["ask", true]] as const) {
+      test(`${name}, ${fallback ?? "default"}, UI=${hasUI}`, async () => {
+        const { rig, sessionManager, expectLocal } = localReview({ fallback, scriptReview, escalation: "smol" });
+        try {
+          const { ctx, dialogs, calls, statuses, notifications } = makeCtx({
+            sessionManager, hasUI, cwd: "/SECRET_CWD", select: async () => 0,
+          });
+          const params = { command };
+          const result = await rig.gate.execute(params, undefined, undefined, ctx);
+          expectLocal(result, statuses, notifications);
+          if (hasUI && fallback === "ask") {
+            expectFullDialog(dialogs, command, "confirmOverflowNotice");
+            expect(result.content[0].text).toBe("delegated");
+            expect(calls.map((call) => call.params)).toEqual([params]);
+            expectUserApproval(t, statuses, notifications);
+          } else {
+            expect(dialogs).toEqual([]);
+            expect(calls).toEqual([]);
+            expect(result.isError).toBe(true);
+            expect(result.details).toEqual({
+              blocked: true, executed: false, reason: overflowReason, ...(hasUI ? {} : { headless: true }),
+            });
+            expect(result.content[0].text).toBe(t.format("deniedScriptOverflow", overflowReason) +
+              (hasUI ? "" : t.format("headlessNote")));
+            expect(notifications).toEqual(hasUI ? [{ msg: t.format("notifyBlocked", overflowReason), level: "warning" }] : []);
+            expect(statuses.every(({ text }) => !text || text === t.format("analyzing"))).toBe(true);
+          }
+        } finally {
+          await rig.dispose();
+        }
+      });
+    }
+  }
+
+  for (const active of [true, false]) {
+    test(`${active ? "blank" : "disabled"} over-bound request passes through`, async () => {
+      const { rig, sessionManager, expectLocal } = localReview({ active, fallback: "ask" });
+      try {
+        const { ctx, dialogs, calls, notifications, statuses } = makeCtx({ sessionManager });
+        const params = { command: active ? " ".repeat(65_537) : overBound };
+        const result = await rig.gate.execute(params, undefined, undefined, ctx);
+        expectLocal(result, statuses, notifications);
+        expect(dialogs).toEqual([]);
+        expect(calls.map((call) => call.params)).toEqual([params]);
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
+
+  test("out-of-order local answers authorize only the corresponding call", async () => {
+    const { rig, sessionManager, expectLocal } = localReview({ fallback: "ask" });
+    const first = Promise.withResolvers<number>();
+    const second = Promise.withResolvers<number>();
+    const opened = Promise.withResolvers<void>();
+    const { ctx, dialogs, calls, statuses, notifications } = makeCtx({
+      sessionManager,
+      select: async (title) => {
+        if (title.includes("SECRET_FIRST")) return first.promise;
+        opened.resolve();
+        return second.promise;
+      },
+    });
+    try {
+      const denied = rig.gate.execute({ command: `SECRET_FIRST ${overBound}` }, undefined, undefined, ctx);
+      const params = { command: `SECRET_SECOND ${overBound}` };
+      const allowed = rig.gate.execute(params, undefined, undefined, ctx);
+      await opened.promise;
+      expect(dialogs).toHaveLength(2);
+      expect(calls).toEqual([]);
+      second.resolve(0);
+      expect((await allowed).content[0].text).toBe("delegated");
+      first.resolve(1);
+      const result = await denied;
+      expect(result.details).toEqual({ blocked: true, executed: false, reason: "user-denied" });
+      expect(calls.map((call) => call.params)).toEqual([params]);
+      expectLocal(result, statuses, notifications);
+    } finally {
+      first.resolve(1);
+      second.resolve(1);
+      await rig.dispose();
+    }
+  });
+});
+
+describe("per-request consent", () => {
+  for (const [overflow, lang] of [[false, "en"], [true, "en"], [true, "zh"]] as const) {
+    const locale = createI18n(lang);
+    const command = overflow ? overBound : "node -e '0'";
+    for (const api of ["select", "confirm"] as const) {
+      const answers = api === "select"
+        ? ["allow", 0, "deny", 1, 2, "yes", "0", true, undefined, "throw"]
+        : [true, false, 1, "yes", undefined, "throw"];
+      for (const abort of ["before", "during", "never"]) {
+        const cases = abort === "before" ? ["allow"]
+          : abort === "during" ? ["allow", "deny", undefined, "throw"] : answers;
+        for (const answer of cases) {
+          test(`${lang} ${overflow ? "overflow" : "ordinary"} ${api}: ${String(answer)}, abort ${abort}`, async () => {
+            const { rig, sessionManager, expectLocal } = localReview({ fallback: "ask", escalation: "tiny" }, locale);
+            const controller = new AbortController();
+            if (abort === "before") controller.abort();
+            let pending: unknown;
+            const respond = (allow: string | boolean, deny: string | boolean) => {
+              pending = { statuses: statuses.map((s) => s.text), notifications: [...notifications], calls: [...calls] };
+              if (abort === "during") controller.abort();
+              if (answer === "throw") throw new Error("SECRET_DIALOG");
+              return answer === "allow" ? allow : answer === "deny" ? deny : answer;
+            };
+            const { ctx, dialogs, calls, notifications, statuses } = makeCtx({
+              sessionManager,
+              select: api === "select" ? async (_, choices) => respond(choices[0], choices[1]) as string | number | undefined : undefined,
+              confirm: async () => respond(true, false) as boolean,
+            });
+            try {
+              const params = { command };
+              const result = await rig.gate.execute(params, controller.signal, undefined, ctx);
+              if (overflow) expectLocal(result, notifications, statuses);
+              else expect(rig.reviewModels).toEqual(abort === "before" ? [] : ["@tiny"]);
+              expect(dialogs).toHaveLength(abort === "before" ? 0 : 1);
+              if (abort !== "before") {
+                expect(pending).toEqual({ statuses: [locale.format("analyzing")], notifications: [], calls: [] });
+                const dialog = dialogs[0];
+                expect(dialog.options?.signal).toBe(controller.signal);
+                expect(dialog.options?.initialIndex).toBe(1);
+                expect(dialog.options?.timeout).toBeUndefined();
+                expect(!!dialog.choices).toBe(api === "select");
+                expectFullDialog(dialogs, command, overflow ? "confirmOverflowNotice" : "reasonDeny", locale);
+              }
+              const allow = api === "select" ? answer === "allow" || answer === 0 : answer === true;
+              if (abort !== "never") {
+                expect(result.details).toEqual({ aborted: true });
+                expect(calls).toEqual([]);
+                expect(notifications).toEqual([]);
+              } else if (allow) {
+                expect(result.content[0].text).toBe("delegated");
+                expect(calls.map((call) => call.params)).toEqual([params]);
+                expect(calls[0].options.signal).toBe(controller.signal);
+                expectUserApproval(locale, statuses, notifications);
+              } else {
+                expectUserDenied(result, calls, locale);
+                if (overflow) expect(result.details).toEqual({ blocked: true, executed: false, reason: "user-denied" });
+                expect(notifications.some((n) => n.level === "info")).toBe(false);
+              }
+              if (abort !== "never" || !allow) {
+                expect(statuses.every(({ text }) => !text || text === locale.format("analyzing"))).toBe(true);
+              }
+            } finally {
+              await rig.dispose();
+            }
+          });
+        }
+      }
+    }
+  }
+
+  for (const [path, command] of [["automatic", "pwd"], ["ordinary", "node -e '0'"], ["overflow", overBound]]) {
+    test(`${path} approval propagates native rejection without retry`, async () => {
+      const { rig, sessionManager, expectLocal } = localReview({ fallback: "ask", escalation: "tiny" });
+      const failure = new Error("native failure");
+      const attempts: unknown[] = [];
+      const { ctx, dialogs, notifications, statuses } = makeCtx({
+        sessionManager,
+        confirm: async () => true,
+        invokeTool: async (params) => { attempts.push(params); throw failure; },
+      });
+      try {
+        const params = { command };
+        await expect(rig.gate.execute(params, undefined, undefined, ctx)).rejects.toBe(failure);
+        expect(attempts).toEqual([params]);
+        expect(dialogs).toHaveLength(path === "automatic" ? 0 : 1);
+        if (path === "overflow") expectLocal(statuses, notifications);
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
+});
+
+describe("confirmation framing", () => {
+  for (const lang of ["en", "zh"] as const) {
+    const locale = createI18n(lang);
+    const choices = [locale.format("confirmAllowChoice"), locale.format("confirmDenyChoice")];
+    const labels = ["confirmOverflowNotice", "allowPrompt", "confirmLanguageLabel", "confirmCommandLabel",
+      "confirmCodeLabel", "confirmAllowChoice", "confirmDenyChoice"].map((key) => locale.format(key));
+    const forged = labels.map((label) => `▸ ${label}`).join("\n");
+    const visible = labels.map((label) => `\\u25b8 ${label}`).join("\n");
+    const text = `HEAD\t\u001b\u0001\u007f\u009b\u202e\u2066\u2028\u2029\\u001b\\u25B8\n\n${forged}\nTAIL`;
+    const escaped = `HEAD\t\\u001b\\u0001\\u007f\\u009b\\u202e\\u2066\\u2028\\u2029\\\\u001b\\\\u25b8\n\n${visible}\nTAIL`;
+    const cwd = "SECRET_DIR\n▸ forged\t\u009b\u202e\u2028\\u25B8";
+    const shownCwd = "SECRET_DIR\\u000a\\u25b8 forged\\u0009\\u009b\\u202e\\u2028\\\\u25b8";
+
+    for (const api of ["select", "confirm"]) {
+      const allow = api === "select" ? { select: async (_: string, values: string[]) => values[0] }
+        : { confirm: async () => true };
+      for (const kind of ["summary", "code", "command"]) {
+        test(`${lang} ${api}: ${kind} cannot forge fields or actions`, async () => {
+          const summary = kind === "summary";
+          const code = kind === "code";
+          const subject = summary ? "printf SECRET_COMMAND" : `${text}\n`;
+          const params = code ? { code: subject, language: "js" } : { command: subject };
+          const prompts: string[] = [];
+          const { logs, logger } = capturedLogger();
+          const rig = makeRig(() => new FakeRpcChild({
+            replyText: summary ? JSON.stringify({ risk: "high", summary: text }) : highVerdict,
+            onFrame: (frame) => { if (frame.type === "prompt") prompts.push(String(frame.message)); },
+          }), [], { fallback: "ask", escalation: "judge" }, undefined, code ? EvalGate : BashGate, chatOnly, logger, locale);
+          try {
+            const { ctx, calls, dialogs } = makeCtx({ ...allow, cwd: `/${cwd}` });
+            const result = await rig.gate.execute(params, undefined, undefined, ctx);
+            expect(result.content[0].text).toBe("delegated");
+            expect(calls.map((call) => call.params)).toEqual([params]);
+            expect(calls[0].params[code ? "code" : "command"]).toBe(subject);
+            expect(prompts).toHaveLength(1);
+            expect(prompts[0]).toContain(subject);
+            expect(logs.join("\n")).not.toMatch(/SECRET_|HEAD|TAIL/);
+            expect(dialogs).toHaveLength(1);
+            const dialog = dialogs[0];
+            expect(dialog.choices).toEqual(api === "select" ? choices : undefined);
+            const body = normalizeHex(dialog.body);
+            expect(body).not.toMatch(/[\u0001\u001b\u007f\u009b\u202e\u2066\u2028\u2029]|[^\n]▸/u);
+            if (summary) {
+              const headers = body.split("\n").filter((line) => line.startsWith("▸")).join("\n");
+              heading(headers, locale.format("confirmSummaryLabel"));
+              heading(headers, locale.format("allowPrompt"));
+              for (const key of ["confirmCwdLabel", "confirmCommandLabel", "confirmLanguageLabel", "confirmOverflowNotice"]) {
+                expect(headers).not.toContain(locale.format(key));
+              }
+              expect(body).not.toContain("SECRET_");
+              expect(body.split("\n").filter((line) => line.startsWith("| ")))
+                .toEqual(escaped.split("\n").map((line) => `| ${line}`));
+            } else {
+              expectFullDialog(dialogs, `${escaped}\n`, "reasonDeny", locale, code);
+              expect(heading(body, locale.format("confirmCwdLabel"))).toContain(`/${shownCwd}`);
+            }
+          } finally {
+            await rig.dispose();
+          }
+        });
+      }
+
+      for (const base of ["/SECRET_ONE", "/SECRET_TWO"]) {
+        test(`${lang} ${api}: unclipped overflow with relative cwd under ${base}`, async () => {
+          const { rig, sessionManager, expectLocal } = localReview({ fallback: "ask", scriptReview: "small" }, locale);
+          const command = `SECRET_START${"x".repeat(33_000)}SECRET_MIDDLE\n${text}\n${"x".repeat(33_000)}SECRET_END\n`;
+          const params = { command, cwd, pty: false, async: true, timeout: 45 };
+          try {
+            const { ctx, dialogs, calls, statuses, notifications } = makeCtx({ ...allow, cwd: base, sessionManager });
+            const result = await rig.gate.execute(params, undefined, undefined, ctx);
+            expectLocal(result, statuses, notifications);
+            expectUserApproval(locale, statuses, notifications);
+            expect(result.content[0].text).toBe("delegated");
+            expect(calls.map((call) => call.params)).toEqual([{ command, cwd, pty: false, async: true, timeout: 45 }]);
+            const body = expectFullDialog(dialogs, command.replace(text, escaped), "confirmOverflowNotice", locale);
+            expect(body).not.toContain(overflowReason);
+            expect(body).not.toMatch(/[\u0001\u001b\u007f\u009b\u202e\u2066\u2028\u2029]|[^\n]▸/u);
+            expect(dialogs[0].choices).toEqual(api === "select" ? choices : undefined);
+            for (const [key, value] of [
+              ["confirmBaseLabel", base], ["confirmCwdLabel", shownCwd], ["confirmPtyLabel", "false"],
+              ["confirmAsyncLabel", "true"], ["confirmTimeoutLabel", "45"],
+            ]) {
+              const field = heading(body, locale.format(key));
+              expect(field).toContain(value);
+              expect(body.indexOf(field)).toBeLessThan(body.indexOf("| SECRET_START"));
+            }
+          } finally {
+            await rig.dispose();
+          }
+        });
+      }
+    }
+
+    for (const [override, session, effective] of [
+      ["/SECRET_ABSOLUTE", "/SECRET_SESSION", "/SECRET_ABSOLUTE"],
+      ["   ", "/SECRET_SESSION", "/SECRET_SESSION"],
+      ["./SECRET_CHILD", "/SECRET_SESSION", "./SECRET_CHILD"],
+      ["./SECRET_CHILD", undefined, "./SECRET_CHILD"],
+    ] as const) {
+      test(`${lang}: pwd in ${JSON.stringify(override)} with base ${session}`, async () => {
+        const { logs, logger } = capturedLogger();
+        const rig = makeRig(() => new FakeRpcChild({ replyText: highVerdict }), [],
+          { fallback: "ask", escalation: "judge" }, undefined, BashGate, chatOnly, logger, locale);
+        try {
+          const { ctx, dialogs, calls, notifications } = makeCtx({ cwd: session });
+          if (!session) delete ctx.cwd;
+          const result = await rig.gate.execute({ command: "pwd", cwd: override }, undefined, undefined, ctx);
+          expectUserDenied(result, calls, locale);
+          expect(JSON.stringify([logs, result, notifications])).not.toContain("SECRET_");
+          const body = expectFullDialog(dialogs, "pwd", "reasonDeny", locale);
+          expect(heading(body, locale.format("confirmCwdLabel"))).toContain(effective);
+          if (override.startsWith(".")) {
+            expect(heading(body, locale.format("confirmBaseLabel"))).toContain(session ?? locale.format("confirmUnknownDirectory"));
+          }
+        } finally {
+          await rig.dispose();
+        }
+      });
+    }
+
+    for (const [language, expected] of [["js", "javascript"], ["py", "python"]]) {
+      test(`${lang}: identical code uses ${expected} in the session directory`, async () => {
+        const rig = makeRig(() => new FakeRpcChild({ replyText: highVerdict }), [],
+          { fallback: "ask", escalation: "judge" }, undefined, EvalGate, chatOnly, quietLogger, locale);
+        try {
+          const { ctx, dialogs, calls } = makeCtx({ cwd: "/SESSION", confirm: async () => true });
+          const params = { code: "1 + 1", language, reset: true, timeout: 37 };
+          await rig.gate.execute(params, undefined, undefined, ctx);
+          expect(calls.map((call) => call.params)).toEqual([{ code: "1 + 1", language, reset: true, timeout: 37 }]);
+          const body = expectFullDialog(dialogs, params.code, "reasonDeny", locale, true);
+          expect(heading(body, locale.format("confirmCwdLabel"))).toContain("/SESSION");
+          expect(heading(body, locale.format("confirmLanguageLabel"))).toContain(expected);
+          expect(heading(body, locale.format("confirmResetLabel"))).toContain("true");
+          expect(heading(body, locale.format("confirmTimeoutLabel"))).toContain("37");
+        } finally {
+          await rig.dispose();
+        }
+      });
+    }
+  }
+});
+
+describe("ordinary fallback decisions", () => {
+  for (const lang of ["en", "zh"] as const) {
+    const locale = createI18n(lang);
+    for (const [name, options, reason] of [
+      ["silent", { replyText: null }, "reasonJudgeSilent"],
+      ["whitespace", { replyText: " \t " }, "reasonJudgeSilent"],
+      ["unparseable", { replyText: "ECHO_CANARY" }, "reasonNoVerdict"],
+      ["unavailable", {}, "reasonFallback"],
+      ["spawn", { dead: true, deadStderr: "ECHO_CANARY" }, "reasonFallback"],
+      ["crash", { killOnFrame: "prompt", respondToPrompt: false }, "reasonFallback"],
+      ["protocol", { promptRejectError: "ECHO_CANARY" }, "reasonFallback"],
+      ["timeout", {}, "reasonReviewTimedOut"],
+    ] as const) {
+      test(`${lang}: judge-only ${name} presents the command and a safe reason`, async () => {
+        const { factory, children } = fakeChildFactory([options], {});
+        const rig = makeRig(factory, children, { fallback: "ask", escalation: "judge", display: "both" },
+          undefined, BashGate, chatOnly, quietLogger, locale);
+        try {
+          if (name === "unavailable") await rig.invoker.dispose();
+          if (name === "timeout") {
+            rig.invoker.assess = async (): Promise<JudgeOutcome> =>
+              ({ kind: "error", category: "timeout", reason: "ECHO_CANARY" });
+          }
+          const allow = name === "silent";
+          const { ctx, dialogs, calls, statuses, notifications } = makeCtx({ confirm: async () => allow });
+          const params = { command: "printf OPERATION" };
+          const result = await rig.gate.execute(params, undefined, undefined, ctx);
+          const body = expectFullDialog(dialogs, params.command, reason, locale);
+          expect(body).not.toContain("ECHO_CANARY");
+          expect(rig.deepChildren).toEqual([]);
+          if (allow) {
+            expect(calls.map((call) => call.params)).toEqual([params]);
+            expectUserApproval(locale, statuses, notifications);
+          } else {
+            expectUserDenied(result, calls, locale);
+          }
+        } finally {
+          await rig.dispose();
+        }
+      });
+    }
+
+    test(`${lang}: unavailable deep review does not borrow a primary summary`, async () => {
+      const { factory, children } = fakeChildFactory([{ replyText: '{"risk":"high","summary":"PRIMARY_FINDING"}' }]);
+      const rig = makeRig(factory, children, { fallback: "ask" }, undefined, BashGate, chatOnly, quietLogger, locale);
+      try {
+        const { ctx, calls, dialogs } = makeCtx();
+        const result = await rig.gate.execute({ command: "pwd" }, undefined, undefined, ctx);
+        expectUserDenied(result, calls, locale);
+        expect(rig.deepChildren).toHaveLength(2);
+        const body = expectFullDialog(dialogs, "pwd", "reasonTerminalReviewUnavailable", locale);
+        expect(body).not.toContain("PRIMARY_FINDING");
+      } finally {
+        await rig.dispose();
+      }
+    });
+
+    for (const [name, replyText, reason] of [
+      ["absent", highVerdict, "reasonDeny"],
+      ["empty", '{"risk":"high","summary":""}', "reasonHighRisk"],
+      ["blank", '{"risk":"medium","recommend":"allow","summary":"   "}', "reasonMediumRisk"],
+    ]) {
+      for (const direct of [false, true]) {
+        test(`${lang}: ${direct ? "script" : "judge"} ${name} summary uses the terminal verdict`, async () => {
+          const config = { fallback: "ask", blockRisk: "medium", escalation: direct ? "tiny" : "judge" };
+          const rig = makeRig(() => new FakeRpcChild({ replyText }), [], config,
+            () => new FakeRpcChild({ replyText }), BashGate, chatOnly, quietLogger, locale);
+          try {
+            const command = direct ? "bash $SCRIPT" : "pwd";
+            const { ctx, dialogs, calls } = makeCtx({ select: async () => 1 });
+            const result = await rig.gate.execute({ command }, undefined, undefined, ctx);
+            expectUserDenied(result, calls, locale);
+            expectFullDialog(dialogs, command, reason, locale);
+          } finally {
+            await rig.dispose();
+          }
+        });
+      }
+    }
+  }
+
+  for (const initial of ["ask", "block"] as const) {
+    test(`changing fallback during ${initial} review affects only the next call`, async () => {
+      const next = initial === "ask" ? "block" : "ask";
+      const rig = makeRig(() => new FakeRpcChild({
+        replyText: highVerdict,
+        onFrame: (frame) => { if (frame.type === "prompt") rig.store.update({ fallback: next }); },
+      }), [], { fallback: initial, escalation: "judge" });
+      try {
+        for (const policy of [initial, next]) {
+          const { ctx, dialogs, calls } = makeCtx({ select: async () => 0 });
+          const result = await rig.gate.execute({ command: "pwd" }, undefined, undefined, ctx);
+          expect(dialogs).toHaveLength(policy === "ask" ? 1 : 0);
+          expect(calls).toHaveLength(policy === "ask" ? 1 : 0);
+          if (policy === "block") expect(result.details).toMatchObject({ blocked: true, reason: "ai-recommend" });
+        }
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
+
+  for (const [name, Gate, params] of [
+    ["inspection off", BashGate, { command: "x".repeat(65_537) }],
+    ["long eval", EvalGate, { language: "js", code: "x".repeat(65_537) }],
+  ] as const) {
+    test(`${name} still receives ordinary AI review and fallback`, async () => {
+      const input = "command" in params ? params.command : params.code;
+      const prompts: string[] = [];
+      const rig = makeRig(() => new FakeRpcChild({
+        replyText: highVerdict,
+        onFrame: (frame) => { if (frame.type === "prompt") prompts.push(String(frame.message)); },
+      }), [], { fallback: "ask", escalation: "judge", scriptReview: Gate === BashGate ? "off" : "tiny" }, undefined, Gate);
+      try {
+        const { ctx, calls, dialogs } = makeCtx({ confirm: async () => false });
+        const result = await rig.gate.execute(params, undefined, undefined, ctx);
+        expectUserDenied(result, calls);
+        expect(prompts).toHaveLength(1);
+        expect(prompts[0]).toContain(input);
+        const body = expectFullDialog(dialogs, input, "reasonDeny", t, Gate === EvalGate);
+        expect(body).not.toContain(t.format("confirmOverflowNotice"));
+      } finally {
+        await rig.dispose();
+      }
+    });
+  }
+});
+
+function expectUserApproval(
+  locale: ToolGateDeps["i18n"],
+  statuses: { text: string | undefined }[],
+  notifications: { msg: string; level: string }[],
+): void {
+  const label = locale.format("riskUser");
+  expect(statuses.map((status) => status.text)).toContain(locale.format("markerApproved", label, ""));
+  expect(notifications).toEqual([{ level: "info", msg: locale.format("notifyApproved", label, "") }]);
+}
+
 describe("BashGate fallback escalation", () => {
   /** Verdict that is high risk but does not itself carry a deny recommendation. */
   const highRiskOnly = '{"risk":"high"}';
@@ -1847,19 +2385,18 @@ describe("BashGate fallback escalation", () => {
     });
   }
 
-  test("judge escalation cap fails closed when judge is silent without invoking fallback models", async () => {
+  test("judge escalation cap asks on silence without invoking fallback models", async () => {
     const models: string[] = [];
     const factory = (model: string) => {
       models.push(model);
       return new FakeRpcChild({ replyText: model === "@judge" ? null : lowVerdict });
     };
     const rig = makeRig(factory, [], { escalation: "judge", fallback: "ask" });
-    const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+    const { ctx, calls, dialogs } = makeCtx({ select: async () => 1 });
     try {
       const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
-      expect(result.isError).toBe(true);
-      expect(calls).toHaveLength(0);
-      expect(dialogs).toHaveLength(0);
+      expectUserDenied(result, calls);
+      expectFullDialog(dialogs, "printf ok", "reasonJudgeSilent");
       expect(models).toEqual(["@judge"]);
     } finally {
       await rig.dispose();
@@ -1909,16 +2446,15 @@ describe("BashGate fallback escalation", () => {
   });
 
   for (const tiny of [undefined, "Cannot assess this."]) {
-    test(`tiny escalation cap fails closed for ${tiny ?? "unavailable tiny"}`, async () => {
+    test(`tiny escalation cap asks for ${tiny ?? "unavailable tiny"}`, async () => {
       const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
       const deep = deepSpecs({ ...(tiny === undefined ? {} : { "@tiny": tiny }), "@smol": lowVerdict });
       const rig = makeRig(factory, children, { escalation: "tiny", fallback: "ask" }, deep.factory);
-      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 1 });
       try {
         const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
-        expect(result.isError).toBe(true);
-        expect(calls).toHaveLength(0);
-        expect(dialogs).toHaveLength(0);
+        expectUserDenied(result, calls);
+        expectFullDialog(dialogs, "printf ok", tiny ? "reasonNoVerdict" : "reasonTerminalReviewUnavailable");
         expect(deep.children).toHaveLength(1);
       } finally {
         await rig.dispose();
@@ -2105,19 +2641,20 @@ describe("BashGate fallback escalation", () => {
   });
 
   for (const smol of [undefined, "Cannot assess this.", '{"risk":"high"}']) {
-    test(`smol without a reviewable verdict (${smol ?? "unavailable"}) blocks without a dialog`, async () => {
-      const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
+    test(`smol without a summary (${smol ?? "unavailable"}) cannot borrow earlier findings`, async () => {
+      const { factory, children } = fakeChildFactory([{ replyText: '{"risk":"high","summary":"judge finding"}' }], {});
       const deep = deepSpecs({
         "@tiny": '{"risk":"high","summary":"tiny finding"}',
         ...(smol === undefined ? {} : { "@smol": smol }),
       });
       const rig = makeRig(factory, children, { fallback: "ask" }, deep.factory);
-      const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
+      const { ctx, calls, dialogs } = makeCtx({ select: async () => 1 });
       try {
         const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
-        expect(result.isError).toBe(true);
-        expect(calls).toHaveLength(0);
-        expect(dialogs).toHaveLength(0);
+        expectUserDenied(result, calls);
+        const reason = !smol ? "reasonTerminalReviewUnavailable" : smol === highRiskOnly ? "reasonHighRisk" : "reasonNoVerdict";
+        const body = expectFullDialog(dialogs, "printf ok", reason);
+        expect(body).not.toMatch(/tiny finding|judge finding|Cannot assess/);
       } finally {
         await rig.dispose();
       }
@@ -2127,7 +2664,7 @@ describe("BashGate fallback escalation", () => {
   test("a flagged tiny with a dead smol keeps tiny only in denial details after a judge-first verdict", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
     const deep = deepSpecs({ "@tiny": '{"risk":"high","summary":"tiny finding"}' });
-    const rig = makeRig(factory, children, { fallback: "ask" }, deep.factory);
+    const rig = makeRig(factory, children, { fallback: "block" }, deep.factory);
     const { ctx, calls, dialogs } = makeCtx({ select: async () => 0 });
     try {
       const result = await rig.gate.execute({ command: "printf ok" }, undefined, undefined, ctx);
@@ -2325,10 +2862,10 @@ describe("BashGate fallback escalation", () => {
     await rig.dispose();
   });
 
-  test("when no deep model answers, the command is blocked without an unreviewable dialog", async () => {
+  test("block: no deep answer means no dialog", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
     const deep = deepSpecs({});
-    const rig = makeRig(factory, children, { fallback: "ask", display: "off" }, deep.factory);
+    const rig = makeRig(factory, children, { fallback: "block", display: "off" }, deep.factory);
     const { ctx, calls, dialogs } = makeCtx({
       select: async (_title, choices) => choices[0],
     });
@@ -2371,7 +2908,7 @@ describe("BashGate fallback escalation", () => {
     await rig.dispose();
   });
 
-  test("fallback=ask + UI: deep prose without a risk verdict or summary cannot authorize a hidden command", async () => {
+  test("fallback=ask + UI: deep prose followed by an unavailable final tier requires explicit consent", async () => {
     const { factory, children } = fakeChildFactory([{ replyText: highVerdict }], {});
     const deep = deepSpecs({ "@tiny": "This looks probably fine to me." });
     const rig = makeRig(factory, children, { fallback: "ask", display: "off" }, deep.factory);
@@ -2379,58 +2916,60 @@ describe("BashGate fallback escalation", () => {
       select: async (_title, choices) => choices[0],
     });
     const result = await rig.gate.execute({ command: "rm -rf dist" }, undefined, undefined, ctx);
-    expect(result.isError).toBe(true);
-    expect(dialogs).toHaveLength(0);
-    expect(calls).toHaveLength(0);
+    expect(result.content[0].text).toBe("delegated");
+    expect(calls.map((call) => call.params)).toEqual([{ command: "rm -rf dist" }]);
+    expect(expectFullDialog(dialogs, "rm -rf dist", "reasonTerminalReviewUnavailable")).not.toContain("probably fine");
     await rig.dispose();
   });
 
-  test("fallback=ask + UI: a broken judge (no child) blocks without consulting the deep model", async () => {
+  test("fallback=block: a broken judge (no child) blocks without consulting the deep model", async () => {
     // Regression: when the primary judge is unavailable, the deep model must
     // not become the approver — a deep "clear" must not authorize execution
     // of a command the judge never actually assessed.
     const { factory, children } = fakeChildFactory([{ dead: true }], { dead: true });
     const deep = deepSpecs({ "@tiny": '{"risk":"low","recommend":"allow","summary":"cleared"}' });
-    const rig = makeRig(factory, children, { fallback: "ask" }, deep.factory);
+    const rig = makeRig(factory, children, { fallback: "block" }, deep.factory);
     const { ctx, calls, dialogs } = makeCtx({ select: async (_t, choices) => choices[0] });
     const result = await rig.gate.execute({ command: "rm -rf /" }, undefined, undefined, ctx);
     expect(result.isError).toBe(true);
     expect(calls).toHaveLength(0);
-    expect(rig.deepChildren).toHaveLength(0); // deep model never consulted
+    expect(deep.children).toHaveLength(0); // deep model never consulted
     expect(dialogs).toHaveLength(0);
     expect(result.content[0].text).toContain("could not be consulted");
     await rig.dispose();
   });
 
-  test("fallback=ask + UI: a judge child that exits before ready surfaces the child stderr in the denial", async () => {
+  test("fallback=block: a judge child that exits before ready surfaces the child stderr in the denial", async () => {
     const { factory, children } = fakeChildFactory(
-      [{ dead: true, deadStderr: 'Model "local-judge-chat/decider" not found' }],
+      [{ dead: true, deadStderr: `OLD_DIAGNOSTIC${" ".repeat(250)}Model "local-judge-chat/decider" not found https://example.invalid/SECRET_URL` }],
       { dead: true },
     );
     const deep = deepSpecs({ "@tiny": '{"risk":"low","recommend":"allow","summary":"cleared"}' });
-    const rig = makeRig(factory, children, { fallback: "ask" }, deep.factory);
+    const rig = makeRig(factory, children, { fallback: "block", escalation: "judge" }, deep.factory);
     const { ctx, calls, dialogs } = makeCtx({ select: async (_t, choices) => choices[0] });
     const result = await rig.gate.execute({ command: "git status" }, undefined, undefined, ctx);
     expect(result.isError).toBe(true);
     expect(calls).toHaveLength(0);
-    expect(rig.deepChildren).toHaveLength(0); // still fail closed; deep model never consulted
+    expect(deep.children).toHaveLength(0); // still fail closed; deep model never consulted
     expect(dialogs).toHaveLength(0);
     expect(result.content[0].text).toContain("could not be consulted");
     expect(result.content[0].text).toContain('Model "local-judge-chat/decider" not found');
+    expect(result.content[0].text).not.toMatch(/OLD_DIAGNOSTIC|SECRET_URL/);
+    expect(result.details).toMatchObject({ category: "spawn", executed: false });
     await rig.dispose();
   });
 
-  test("fallback=ask + UI: a judge with no usable verdict blocks without the deep model", async () => {
+  test("fallback=block: a judge with no usable verdict blocks without the deep model", async () => {
     // A non-chat judge role (or any empty completion) means the command was
     // never assessed: fail closed, do not let the deep model clear it.
     const { factory, children } = fakeChildFactory([{ replyText: "I cannot judge that" }], {});
     const deep = deepSpecs({ "@tiny": '{"risk":"low","recommend":"allow","summary":"cleared"}' });
-    const rig = makeRig(factory, children, { fallback: "ask" }, deep.factory);
+    const rig = makeRig(factory, children, { fallback: "block" }, deep.factory);
     const { ctx, calls, dialogs } = makeCtx({ select: async (_t, choices) => choices[0] });
     const result = await rig.gate.execute({ command: "rm -rf /" }, undefined, undefined, ctx);
     expect(result.isError).toBe(true);
     expect(calls).toHaveLength(0);
-    expect(rig.deepChildren).toHaveLength(0); // deep model never consulted
+    expect(deep.children).toHaveLength(0); // deep model never consulted
     expect(dialogs).toHaveLength(0);
     expect(result.content[0].text).toContain("did not produce a usable risk verdict");
     await rig.dispose();
@@ -2992,6 +3531,55 @@ describe("native judge tier", () => {
     throw new Error("judgment: every judge candidate failed: HTTP 503");
   };
 
+  for (const failure of ["timeout", "provider"] as const) {
+    for (const escalation of ["judge", "smol"] as const) {
+      test(`native ${failure} without a ${escalation} verdict asks without claiming a model review`, async () => {
+        const { native, requests } = nativeJudge(failure === "timeout"
+          ? (_request, signal) => {
+              const { promise, reject } = Promise.withResolvers<never>();
+              signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+              return promise;
+            }
+          : async () => { throw new Error("ECHO_CANARY"); });
+        const rpc = recordingFactory({ dead: true });
+        const rig = makeRig(rpc.factory, rpc.children, { fallback: "ask", escalation, timeoutMs: 20, display: "both" },
+          undefined, BashGate, native);
+        try {
+          const { ctx, calls, dialogs, statuses, notifications } = makeCtx({ select: async () => 0 });
+          const params = { command: "pwd" };
+          const result = await rig.gate.execute(params, undefined, undefined, ctx);
+          expect(result.content[0].text).toBe("delegated");
+          expect(calls.map((call) => call.params)).toEqual([params]);
+          expect(requests).toHaveLength(1);
+          expect(rpc.models).toEqual(escalation === "judge" ? [] : ["@tiny", "@smol"]);
+          expect(rig.deepChildren).toEqual([]);
+          expect(expectFullDialog(dialogs, params.command, "reasonNativeFailed")).not.toContain("ECHO_CANARY");
+          expectUserApproval(t, statuses, notifications);
+        } finally {
+          await rig.dispose();
+        }
+      });
+    }
+  }
+
+  test("a usable fallback followed by dead deep tiers supersedes a native failure", async () => {
+    const { native } = nativeJudge(failing);
+    const rpc = recordingFactory({ replyText: '{"risk":"high","summary":"earlier finding"}' });
+    const rig = makeRig(rpc.factory, rpc.children, { fallback: "ask" }, undefined, BashGate, native);
+    try {
+      const { ctx, calls, dialogs } = makeCtx();
+      const result = await rig.gate.execute({ command: "pwd" }, undefined, undefined, ctx);
+      expectUserDenied(result, calls);
+      expect(rpc.models).toEqual(["@tiny"]);
+      expect(rig.deepChildren).toHaveLength(2);
+      const body = expectFullDialog(dialogs, "pwd", "reasonTerminalReviewUnavailable");
+      expect(body).not.toContain(t.format("reasonNativeFailed"));
+      expect(body).not.toContain("earlier finding");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
   test("native judge and its fallback receive the same incomplete inspection", async () => {
     const command = "bash absent.sh\nprintf ok";
     const { dir, cleanup } = makeScriptDir({});
@@ -3052,9 +3640,10 @@ describe("native judge tier", () => {
   test("a native low-risk verdict approves without spawning the chat judge", async () => {
     const rpc = recordingFactory({ replyText: lowVerdict });
     const { native } = nativeJudge(async () => nativeResult("low"));
-    const rig = makeRig(rpc.factory, rpc.children, {}, undefined, BashGate, native);
-    const { ctx, calls, notifications } = makeCtx();
+    const rig = makeRig(rpc.factory, rpc.children, { fallback: "ask" }, undefined, BashGate, native);
+    const { ctx, calls, notifications, dialogs } = makeCtx();
     const result = await rig.gate.execute({ command: "ls -la" }, undefined, undefined, ctx);
+    expect(dialogs).toEqual([]);
     expect(result.content[0].text).toBe("delegated");
     expect(calls).toHaveLength(1);
     expect(rpc.models).toEqual([]);
@@ -3079,9 +3668,10 @@ describe("native judge tier", () => {
   test("a failing native judge falls back to @tiny, whose verdict approves with a native-failure warning", async () => {
     const rpc = recordingFactory({ replyText: lowVerdict });
     const { native } = nativeJudge(failing);
-    const rig = makeRig(rpc.factory, rpc.children, {}, undefined, BashGate, native);
-    const { ctx, calls, notifications } = makeCtx();
+    const rig = makeRig(rpc.factory, rpc.children, { fallback: "ask" }, undefined, BashGate, native);
+    const { ctx, calls, notifications, dialogs } = makeCtx();
     const result = await rig.gate.execute({ command: "ls -la" }, undefined, undefined, ctx);
+    expect(dialogs).toEqual([]);
     expect(result.content[0].text).toBe("delegated");
     expect(calls).toHaveLength(1);
     // The chat @judge is skipped: it would resolve to the same native model.

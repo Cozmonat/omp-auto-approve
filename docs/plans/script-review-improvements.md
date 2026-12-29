@@ -1,6 +1,6 @@
 # Script Review Improvements Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use software-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **ARCHIVED — HISTORICAL ONLY.** No active tasks. The historical checkboxes below are NOT active — do not execute this checklist, and do not treat its limits or policies as current. For current fallback/overflow behavior use [fallback-review-policy.md](fallback-review-policy.md) exclusively. The body below is the original base document, preserved verbatim for history.
 
 **Goal:** Make script analysis execution-aware, preserve escalation evidence safely, and expose consistent `off`, `judge`, `tiny`, and `small` script-review choices.
 
@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript, Bun, existing RPC judge invokers and native judge lane.
 
-**Spec:** This plan; the requirements below are the approved scope.
+**Spec:** Historical record only. The requirements below were the scope of the original document; they are not current authorization or instructions.
 
 ## Global Constraints
 

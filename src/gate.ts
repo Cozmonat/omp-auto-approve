@@ -2,24 +2,13 @@
  * Auto Approve — tool gate.
  *
  * ToolGate shadows a native built-in tool (bash, eval) via registerTool.
- * Two-stage decision: a first-pass risk verdict, then pure policy
- * (policy.ts).  Stage 1 runs natively (native-judge.ts: one typed `risk`
- * judgment through the host's judge-role chain) when the host `judge` role
- * resolves to a System One backend, else on the judge model through the
- * persistent RPC child (judge.ts). A failed native judgment, or a chat
- * judge that produces no usable verdict, falls back through the permitted
- * tiers while retaining a lane warning when the primary lane was native
- * or silent. Scripts can start at a review tier
- * instead, bounded by the same ceiling. Below the threshold the call delegates
- * to the native tool via ctx.invokeTool (inheriting shell path resolution,
- * env hardening, PTY and output truncation for bash; in-process execution
- * for eval). Flagged operations receive independent reviews up to the
- * configured ceiling; any clear auto-approves. At the ceiling, confirmed
- * risk blocks (fallback=block, or headless) or is reviewed by the user
- * in a dialog (fallback=ask with a UI). Headless sessions never prompt;
- * the denial text tells the model why (judge declined / risk rating, plus
- * the final review's finding / judge unavailable, and a headless note)
- * so it can choose a safer alternative.
+ * Shell scanner exhaustion bypasses all AI review. Otherwise a script
+ * can start at a review tier, or the native or RPC judge goes first.
+ * An unusable judge response can fall back to a permitted reviewer;
+ * flagged verdicts escalate up to the configured ceiling. A clear at
+ * any stage delegates to the native tool with the original parameters.
+ * A remaining blocker (including scanner exhaustion) requires explicit
+ * one-time consent under interactive fallback=ask, and denies otherwise.
  *
  * Surfaces per display setting: marker = transient status-row feedback
  * (the "analyzing" status, then the approval marker, auto-cleared),
@@ -42,6 +31,7 @@ import {
 } from "./judge";
 import { assessNative, buildNativeJudgment, type NativeJudge } from "./native-judge";
 import { SessionContextGatherer } from "./context";
+import { confirmReview, type Confirmation } from "./confirmation";
 import { classifyEval, formatScriptSection, inspectScripts, type InspectScriptsResult } from "./scripts";
 import { displaySurfaces } from "./config";
 import type { AutoApproveConfig, ConfigStore } from "./config";
@@ -125,10 +115,9 @@ export const BASH_TOOL_SPEC: ToolSpec = {
   name: "bash",
   label: "Bash",
   description:
-    "Executes a bash command. Auto Approve judges each command with a " +
-    "risk model: low-risk commands run without review; blocked commands " +
-    "are denied and never executed. In a headless session a denial is " +
-    "final (no confirmation dialog) and explains its reason.",
+    "Executes a bash command. Auto Approve runs commands cleared by risk review. " +
+    "If the shell scanner reaches its limit, no AI review takes place. " +
+    "Uncleared commands are denied unless interactive ask mode obtains one-time approval.",
   schema: buildBashSchema,
   extractSubject: (params) => {
     const p = params as { command?: unknown } | null;
@@ -148,11 +137,9 @@ export const EVAL_TOOL_SPEC: ToolSpec = {
   name: "eval",
   label: "Eval",
   description:
-    "Executes Python or JavaScript code in the session process. Auto " +
-    "Approve judges each evaluation with a risk model: low-risk code runs " +
-    "without review; blocked code is denied and never executed. In a " +
-    "headless session a denial is final (no confirmation dialog) and " +
-    "explains its reason.",
+    "Executes Python or JavaScript code in the session process. Auto Approve runs " +
+    "code cleared by risk review. Uncleared code is denied unless interactive ask " +
+    "mode obtains one-time approval.",
   schema: buildEvalSchema,
   extractSubject: (params) => {
     const p = params as { code?: unknown } | null;
@@ -190,29 +177,28 @@ function riskLabel(t: I18n, risk: JudgeVerdict["risk"] | undefined): string {
   return t.format(key);
 }
 
-/** Localized human reason for a blocked verdict. */
+/** Fixed reasons only: neither reviewer text nor provider diagnostics belong in a prompt. */
 function blockReasonText(
   t: I18n,
-  decisionReason: "ai-risk" | "ai-recommend" | "fallback",
   verdict: JudgeVerdict | null,
-  outcome: JudgeOutcome,
+  outcome: JudgeOutcome | undefined,
+  laneFailure: "native" | "silent" | undefined,
 ): string {
-  if (decisionReason === "fallback") {
-    // Empty means the judge answered but produced no usable verdict —
-    // saying "unavailable" would mislead the model (and the user) about
-    // why the block happened. Two distinct empties: unparseable text (the
-    // model did respond) versus no output at all, which usually signals a
-    // broken judge/provider lane (e.g. a native System One / typesafe judge
-    // model that cannot answer a chat prompt after a host update).
-    if (outcome.kind === "empty") {
-      return outcome.reason === "unparseable verdict"
-        ? t.format("reasonNoVerdict")
-        : t.format("reasonJudgeSilent");
-    }
-    return t.format("reasonFallback");
+  if (verdict) {
+    if (verdict.recommend === "deny") return t.format("reasonDeny");
+    return t.format(verdict.risk === "high" ? "reasonHighRisk" : "reasonMediumRisk");
   }
-  if (decisionReason === "ai-recommend") return t.format("reasonDeny");
-  return verdict?.risk === "high" ? t.format("reasonHighRisk") : t.format("reasonMediumRisk");
+  if (laneFailure === "native") return t.format("reasonNativeFailed");
+  if (laneFailure === "silent") return t.format("reasonJudgeSilent");
+  if (outcome?.kind === "empty") return t.format("reasonNoVerdict");
+  if (outcome?.kind === "error" && outcome.category === "timeout") return t.format("reasonReviewTimedOut");
+  return t.format("reasonFallback");
+}
+
+/** Keep model prose on one line on plain-text feedback surfaces. */
+function feedbackSummary(summary: string): string {
+  return summary.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 /** Fixed, payload-free detection label for a script-like request. */
@@ -342,6 +328,54 @@ export class ToolGate {
 
     // Bash resolves relative paths against params.cwd; eval uses the session cwd.
     const cwd = spec.executionCwd(params, ctx.cwd);
+    const canAsk = cfg.fallback === "ask" && ctx.hasUI;
+    const approveAndRun = (
+      label: string, summary?: string, laneNote?: string,
+    ): Promise<AgentToolResult> | AgentToolResult => {
+      if (signal?.aborted) return this.aborted();
+      const surfaces = displaySurfaces(cfg);
+      if (surfaces.marker || (ctx.hasUI && surfaces.notify)) {
+        const suffix = summary ? `: ${feedbackSummary(summary)}` : "";
+        if (surfaces.marker) {
+          const marker = t.format("markerApproved", label, suffix);
+          // Transfer ownership of the analyzing row from execute() to the timer.
+          this.status(ctx, status.id, laneNote ? `${marker}\n${laneNote}` : marker);
+          status.open = false;
+          this.scheduleStatusClear(ctx, status.id);
+        }
+        if (ctx.hasUI && surfaces.notify) {
+          const approved = t.format("notifyApproved", label, suffix);
+          this.notify(ctx, laneNote ? `${approved}\n${laneNote}` : approved, "info");
+        }
+      }
+      if (signal?.aborted) return this.aborted();
+      return this.delegate(params, signal, onUpdate, ctx);
+    };
+
+    const askUser = async (
+      input: Confirmation, denialDetails?: Record<string, unknown>, laneNote?: string,
+    ): Promise<AgentToolResult> => {
+      if (signal?.aborted) return this.aborted();
+      let choice: "allow" | "deny";
+      try {
+        choice = await confirmReview(ctx, t, input, signal);
+      } catch {
+        // A UI failure is not permission. Never catch native delegation errors here.
+        choice = "deny";
+      }
+      if (signal?.aborted) return this.aborted();
+      if (choice === "allow") {
+        return approveAndRun(t.format("riskUser"), "summary" in input ? input.summary : undefined, laneNote);
+      }
+      this.notify(ctx, t.format("notifyBlocked", t.format("userDenied")), "warning");
+      return this.textError(t.format("deniedUserDenied"), {
+        blocked: true,
+        reason: "user-denied",
+        executed: false,
+        ...denialDetails,
+      });
+    };
+
     // Script inspection is shell-only: eval code is itself the subject, and
     // the shell scanner must never judge it. `off` skips inspection (and
     // any script prompt section) for every surface.
@@ -353,6 +387,10 @@ export class ToolGate {
       // Only shell-scanner exhaustion prevents review. Incomplete file
       // inspection is evidence for the reviewer, not a risk verdict.
       if (scripts.overflow) {
+        if (signal?.aborted) return this.aborted();
+        if (canAsk) {
+          return askUser({ subject, subjectInfo, params, cwd, reason: t.format("confirmOverflowNotice") });
+        }
         const reason = scripts.overflow;
         if (ctx.hasUI) this.notify(ctx, t.format("notifyBlocked", reason), "warning");
         const text = t.format("deniedScriptOverflow", reason);
@@ -424,47 +462,22 @@ export class ToolGate {
       return this.aborted();
     }
 
-    // Only the terminal (`final`) assessment may decide or confirm; earlier
-    // flagged verdicts retained as `evidence` are denial diagnostics only.
-    // Refreshed after the judge-first escalation below replaces deepResult.
-    let finalDeep: DeepAnalysisResult["final"] = deepResult?.final ?? null;
-    const verdict = outcome ? (outcome.kind === "verdict" ? outcome.verdict : null) : finalDeep?.verdict ?? null;
+    const verdict = outcome?.kind === "verdict" ? outcome.verdict : deepResult?.final?.verdict ?? null;
     const decision = decide(verdict, cfg.blockRisk);
     log(`decision=${decision.verdict} reason=${decision.reason} outcome=${outcome?.kind ?? "script-review"}`);
 
     // Keep judge-lane diagnostics on the selected approval surface instead
     // of forcing a toast in marker/off mode. Blocked verdicts still toast.
     const laneFailure = judged?.laneFailure;
-    const laneNote = laneFailure
-      ? t.format(laneFailure === "native" ? "notifyNativeFailed" : "notifyJudgeSilent", judged?.fallbackModel ?? "")
+    const laneNote = laneFailure && judged?.fallbackModel
+      ? t.format(laneFailure === "native" ? "notifyNativeFailed" : "notifyJudgeSilent", judged.fallbackModel)
       : undefined;
-    const surfaces = displaySurfaces(cfg);
-    const showApproval = (label: string, summary: string | undefined): void => {
-      const suffix = summary ? `: ${summary}` : "";
-      if (surfaces.marker) {
-        const marker = t.format("markerApproved", label, suffix);
-        // The approval marker takes over the analyzing row and auto-clears;
-        // execute()'s finally leaves it alone (status.open === false).
-        this.status(ctx, status.id, laneNote ? `${marker}\n${laneNote}` : marker);
-        status.open = false;
-        this.scheduleStatusClear(ctx, status.id);
-      }
-      if (ctx.hasUI && surfaces.notify) {
-        const approved = t.format("notifyApproved", label, suffix);
-        this.notify(ctx, laneNote ? `${approved}\n${laneNote}` : approved, "info");
-      }
-    };
-
     if (decision.verdict === "allow") {
-      showApproval(riskLabel(t, verdict?.risk), verdict?.summary);
-      return this.delegate(params, signal, onUpdate, ctx);
+      return approveAndRun(riskLabel(t, verdict?.risk), verdict?.summary, laneNote);
     }
 
-    // Review only up to the configured ceiling. A clear can approve early;
-    // only the selected final assessment may supply a confirmation summary.
-    const canAsk = cfg.fallback === "ask" && ctx.hasUI;
     if (outcome && outcome.kind !== "verdict") {
-      log(`first pass produced no verdict (outcome=${outcome.kind}); blocking without deep analysis`);
+      log(`no usable verdict (outcome=${outcome.kind}); applying fallback policy`);
     }
     if (outcome?.kind === "verdict" && cfg.escalation !== "judge") {
       deepResult = await runDeepAnalysis(deepInvoker, subject, { ...inputs, blockRisk: cfg.blockRisk }, logger);
@@ -472,17 +485,15 @@ export class ToolGate {
         log("aborted during deep analysis");
         return this.aborted();
       }
-      finalDeep = deepResult.final;
-      const deepDecision = decide(finalDeep?.verdict ?? null, cfg.blockRisk);
+      const deepDecision = decide(deepResult.final?.verdict ?? null, cfg.blockRisk);
       if (deepDecision.verdict === "allow") {
         // The deeper analysis re-checked the subject and cleared it: no real
         // risk at the configured threshold, so approve without a dialog.
-        showApproval(t.format("riskDeep"), deepResult.final?.verdict?.summary);
         log(`deep analysis cleared the subject, auto-approving (risk=${deepResult.final?.verdict?.risk ?? "unknown"})`);
-        return this.delegate(params, signal, onUpdate, ctx);
+        return approveAndRun(t.format("riskDeep"), deepResult.final?.verdict?.summary, laneNote);
       }
     }
-    const reviewVerdict = !outcome || cfg.escalation === "judge" ? verdict : deepResult?.final?.verdict;
+    const finalDeep = deepResult?.final;
     // Denial diagnostics only: the final assessment when present, else the
     // retained earlier flagged verdict. Never used for decisions, dialog
     // bodies, or delegation.
@@ -492,30 +503,20 @@ export class ToolGate {
       deepModel: diagnosticDeep.model,
       ...(outcome ? { analysis: diagnosticDeep.text } : {}),
     } : undefined;
-    if (canAsk && reviewVerdict?.summary) {
-      // Only a usable model-generated summary appears in the dialog.
-      // Without one, the hidden command cannot be reviewed by the user.
-      const body = `${reviewVerdict.summary}\n\n${t.format("allowPrompt")}`;
-      const choice = await this.confirmDialog(ctx, t.format("confirmTitle"), body);
-      if (choice === "allow") {
-        // Interrupted after approval → do not execute.
-        if (signal?.aborted) {
-          log("aborted after user approval, not executing");
-          return this.aborted();
-        }
-        showApproval(t.format("riskUser"), reviewVerdict?.summary);
-        log("user approved, delegating to native");
-        return this.delegate(params, signal, onUpdate, ctx);
-      }
-      const denied = t.format("userDenied");
-      this.notify(ctx, t.format("notifyBlocked", denied), "warning");
-      return this.textError(t.format("deniedUserDenied"), {
-        blocked: true,
-        reason: "user-denied",
-        executed: false,
+    if (canAsk) {
+      // A missing terminal review must not resurrect an earlier verdict or lane failure.
+      const terminal = deepResult ? finalDeep?.verdict ?? null : verdict;
+      const summary = terminal?.summary;
+      const input: Confirmation = summary?.trim() ? { summary } : {
+        subject, subjectInfo, params, cwd,
+        reason: deepResult && !terminal
+          ? t.format(finalDeep ? "reasonNoVerdict" : "reasonTerminalReviewUnavailable")
+          : blockReasonText(t, terminal, outcome, laneFailure),
+      };
+      return askUser(input, {
         ...(verdict?.risk ? { risk: verdict.risk } : {}),
         ...reviewDetails,
-      });
+      }, laneNote);
     }
     // A model summary fed back to the agent is bounded. The denial text ends
     // the sentence itself, so remove the summary's own terminal punctuation.
@@ -529,14 +530,15 @@ export class ToolGate {
       // Preserve judge-lane diagnostics only when the judge lane ran.
       reasonText = laneFailure
         ? t.format(laneFailure === "native" ? "reasonNativeFailed" : "reasonJudgeSilent")
-        : blockReasonText(t, decision.reason, verdict, outcome);
+        : blockReasonText(t, verdict, outcome, laneFailure);
       const deepNote = finalDeep?.verdict ? t.format("deniedDeepConfirmed", finalDeep.model, summarySuffix) : "";
       denialText = this.denialText(t, decision.reason, verdict, outcome, ctx.hasUI, deepNote);
     } else {
-      reasonText = finalDeep?.verdict
+      const text = finalDeep?.verdict
         ? t.format("deniedScriptRisk", finalDeep.model, summarySuffix)
         : t.format("deniedScriptUnavailable");
-      denialText = ctx.hasUI ? reasonText : reasonText + t.format("headlessNote");
+      reasonText = feedbackSummary(text);
+      denialText = ctx.hasUI ? text : text + t.format("headlessNote");
     }
     if (finalDeep) {
       log(`deep analysis (${finalDeep.model}) did not clear the subject (risk=${finalDeep.verdict?.risk ?? "unknown"}); blocking`);
@@ -591,8 +593,7 @@ export class ToolGate {
     // A failed native judge would resolve to the same model in chat mode.
     // The lane warning is only meaningful for a native or silent primary;
     // every other unusable primary outcome falls back without one, and
-    // keeps the original outcome (failing closed) if no fallback verdict
-    // is usable.
+    // keeps the original outcome for the fallback policy if none succeeds.
     let laneFailure: "native" | "silent" | undefined;
     let fallbackModel: string | undefined;
     if (outcome.kind !== "verdict") {
@@ -615,27 +616,13 @@ export class ToolGate {
           fallbackModel = fallback.model;
           log(`fallback verdict from ${fallback.model}`);
         } else {
-          log("judge fallback produced no usable verdict; failing closed");
+          log("judge fallback produced no usable verdict; retaining original outcome");
         }
       }
     }
     return { outcome, laneFailure, fallbackModel };
   }
 
-  /** The user-approval dialog: two-choice select when the host offers
-   *  ui.select, a plain confirm otherwise.  Any unresolvable answer fails
-   *  closed to "deny". */
-  private async confirmDialog(ctx: ExtensionCtx, title: string, body: string): Promise<"allow" | "deny"> {
-    const allow = "✅ Allow once";
-    const deny = "❌ Deny";
-    if (typeof ctx.ui.select === "function") {
-      const choice = await ctx.ui.select(`${title}\n\n${body}`, [allow, deny]);
-      if (choice === allow || choice === 0) return "allow";
-      if (choice === deny || choice === 1) return "deny";
-      return "deny"; // undefined / unexpected → fail closed
-    }
-    return (await ctx.ui.confirm(title, body)) ? "allow" : "deny";
-  }
 
   /** Best-effort toast; a broken ui surface must never fail the tool call. */
   private notify(ctx: ExtensionCtx, msg: string, level: "info" | "warning"): void {

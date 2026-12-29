@@ -39,9 +39,13 @@ export interface AutoApproveConfig {
   /** Judge risk level at or above which an operation is blocked. */
   blockRisk: BlockRisk;
   /** Policy when the risk threshold is crossed or no usable verdict
-   *  arrives: "ask" presents a dialog with the deep-analysis summary only
-   *  when the full subject was assessed and a summary exists (otherwise
-   *  blocks); "block" denies without asking (fail-closed default). */
+   *  arrives: "ask" offers a one-time Allow/Deny dialog only in an
+   *  interactive UI — showing the final reviewer's summary when one
+   *  exists, otherwise the full operation with execution context and a
+   *  localized reason (scanner exhaustion goes straight to the local
+   *  dialog with no reviewer involved). Denial, cancellation, and any
+   *  non-explicit answer block; "block" denies without asking
+   *  (fail-closed default). */
   fallback: FallbackMode;
   /** Highest permitted review tier. Default smol preserves full escalation. */
   escalation: EscalationLevel;

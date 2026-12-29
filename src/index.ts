@@ -24,7 +24,7 @@ import { ModeManager, DISPLAY_VALUES, BLOCK_RISK_VALUES, FALLBACK_VALUES, ESCALA
 import { BashGate, EvalGate, type ToolGate } from "./gate";
 import { SessionContextGatherer } from "./context";
 
-const SAFE_CALL_GUIDANCE = `Auto Approve reviews bash and eval before execution. A rejected call did not execute. Assessment failures also block execution; they are not evidence that the requested operation is unsafe.
+const SAFE_CALL_GUIDANCE = `Auto Approve reviews bash and eval before execution. A rejected call did not execute. Assessment failures do not mean an operation is unsafe. They require explicit one-time user approval in interactive ask mode; otherwise they block execution. Shell scanner overflow uses the same policy without AI review.
 
 Prefer inspection before mutation, explicit working directories and targets, and bounded, reversible changes. Use dedicated read/search/edit tools for their intended operations rather than opaque shell or eval scripts. Keep executable code understandable and avoid bundling unrelated side effects.
 
@@ -32,7 +32,7 @@ Treat destructive changes, privilege escalation, secret exposure, unreviewed cod
 
 Before running a call, consider what stdout, stderr (including errors), and eval return values could disclose to the agent model. A read-only call can expose secrets or other private user data even without network access. Return only what the task needs: prefer targeted queries and local aggregation, and redact sensitive values before they reach tool results. Keep private data out of examples and logs.
 
-After denial, use its reason to choose a genuinely safer approach. Do not conceal the action, split it to evade review, route the same denied operation through another tool, or disable or weaken the classifier. If no safe authorized approach exists, report the blocker. Headless sessions cannot obtain an approval dialog.`;
+After denial, use its reason to choose a genuinely safer approach. Do not conceal the action, split it to evade review, route the same denied operation through another tool, or disable or weaken the classifier. If no safe authorized approach exists, report the blocker. With fallback "ask", an interactive user may allow a blocked operation once; that decision belongs to the user, not to you — do not press for it, repeat the request, or treat a denied dialog as a reason to retry. Headless sessions cannot obtain an approval dialog, so a denial there is final.`;
 
 /** Test seams for the extension factory. */
 export interface AutoApproveOptions {
@@ -287,7 +287,7 @@ export class AutoApprove {
     const host = new HostResolver(this.logger, options.hostRuntime);
     const launch: HostLaunchSpec =
       host.resolve() ??
-      (this.logger.log("auto-approve: host unresolved; judge assessments will fail closed"),
+      (this.logger.log("auto-approve: host unresolved; subprocess review unavailable, applying configured fallback if no reviewer clears the operation"),
       { command: "auto-approve-unavailable", prefixArgs: [] });
     const invokerOptions = {
       idleMs: this.configStore.config.idleMs,

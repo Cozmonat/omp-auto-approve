@@ -32,6 +32,8 @@ interface Dictionary {
   reasonNoVerdict: string;
   reasonJudgeSilent: string;
   reasonNativeFailed: string;
+  reasonTerminalReviewUnavailable: string;
+  reasonReviewTimedOut: string;
   riskLow: string;
   riskMedium: string;
   riskHigh: string;
@@ -84,6 +86,22 @@ interface Dictionary {
   riskStatus: string;
   confirmTitle: string;
   allowPrompt: string;
+  confirmAllowChoice: string;
+  confirmDenyChoice: string;
+  confirmReasonLabel: string;
+  confirmOverflowNotice: string;
+  confirmCwdLabel: string;
+  confirmBaseLabel: string;
+  confirmUnknownDirectory: string;
+  confirmLanguageLabel: string;
+  confirmPtyLabel: string;
+  confirmAsyncLabel: string;
+  confirmResetLabel: string;
+  confirmTimeoutLabel: string;
+  confirmSummaryLabel: string;
+  confirmCommandLabel: string;
+  confirmCodeLabel: string;
+  confirmEscapeNote: string;
   userDenied: string;
   riskUser: string;
   riskDeep: string;
@@ -102,7 +120,7 @@ const EN: Dictionary = {
     "  display <off|marker|toast|both>  where auto-approval is shown (persisted)",
     "  risk                   show the block risk level",
     "  risk <medium|high>    block risk level (persisted)",
-    "  fallback <ask|block>  policy when the risk threshold is crossed (persisted)",
+    "  fallback <ask|block>  ask you or block when an operation is not cleared (persisted)",
     "  escalation            show the highest permitted review tier",
     "  escalation <judge|tiny|smol>  set the review ceiling (persisted)",
     "  script                show script entry mode",
@@ -131,6 +149,8 @@ const EN: Dictionary = {
   reasonNoVerdict: "no usable verdict",
   reasonJudgeSilent: "judge produced no output",
   reasonNativeFailed: "native judge failed",
+  reasonTerminalReviewUnavailable: "final review unavailable",
+  reasonReviewTimedOut: "review timed out",
   riskLow: "low risk",
   riskMedium: "medium risk",
   riskHigh: "high risk",
@@ -146,8 +166,8 @@ const EN: Dictionary = {
   deniedUserDenied: "You declined this command in the review dialog. Nothing was executed. Do not re-run the same command without a new reason justifying it.",
   deniedDeepConfirmed: " Further review ({0}) also flagged it{1}.",
   headlessNote: " This session is headless (no user interface), so no confirmation dialog was shown.",
-  analyzing: "👀 Reviewing command with judge model…",
-  analyzingEval: "👀 Reviewing code with judge model…",
+  analyzing: "👀 Reviewing command…",
+  analyzingEval: "👀 Reviewing code…",
   cmdOnDescription: "enable auto-approve",
   cmdOffDescription: "disable auto-approve",
   cmdStatusDescription: "show current settings",
@@ -159,9 +179,9 @@ const EN: Dictionary = {
   cmdDisplayBothDescription: "status-row markers and chat toast",
   cmdRiskMediumDescription: "block medium and high risk",
   cmdRiskHighDescription: "block high risk only",
-  cmdFallbackDescription: "set the policy when the risk threshold is crossed (ask|block)",
-  cmdFallbackAskDescription: "ask the user if the final permitted review still flags risk",
-  cmdFallbackBlockDescription: "block if the final permitted review still flags risk",
+  cmdFallbackDescription: "set the policy when an operation is not cleared (ask|block)",
+  cmdFallbackAskDescription: "ask you to allow once or deny; blocks when there is no UI",
+  cmdFallbackBlockDescription: "block operations that are not cleared (default)",
   fallbackStatus: "fallback policy: {0}",
   fallbackSwitched: "fallback policy set to {0}.",
   cmdEscalationDescription: "set the highest review tier (judge|tiny|smol)",
@@ -179,8 +199,24 @@ const EN: Dictionary = {
   scriptSwitched: "script entry mode set to {0}.",
   displayStatus: "display mode: {0}",
   riskStatus: "block risk: {0}",
-  confirmTitle: "⚠️ Dangerous command review",
+  confirmTitle: "⚠️ Review before execution",
   allowPrompt: "Allow execution?",
+  confirmAllowChoice: "✅ Allow once",
+  confirmDenyChoice: "❌ Deny",
+  confirmReasonLabel: "Reason",
+  confirmOverflowNotice: "Scanner limit exceeded. This command is too long or too complex to scan, and NO AI review took place.",
+  confirmCwdLabel: "Working directory",
+  confirmBaseLabel: "Session directory",
+  confirmUnknownDirectory: "unknown",
+  confirmLanguageLabel: "Language",
+  confirmPtyLabel: "Interactive terminal (pty)",
+  confirmAsyncLabel: "Run in background (async)",
+  confirmResetLabel: "Reset session state (reset)",
+  confirmTimeoutLabel: "Timeout",
+  confirmSummaryLabel: "Reviewer's summary",
+  confirmCommandLabel: "Command",
+  confirmCodeLabel: "Code",
+  confirmEscapeNote: "Shown escaped: \\\\ is one backslash, \\uXXXX is a hidden or reserved character",
   userDenied: "user denied",
   riskUser: "user",
   riskDeep: "deep review",
@@ -199,7 +235,7 @@ const ZH: Dictionary = {
     "  display <off|marker|toast|both>  自动审批的展示位置(会持久化)",
     "  risk                   显示拦截的风险等级",
     "  risk <medium|high>   拦截的风险等级(会持久化)",
-    "  fallback <ask|block> 风险阈值被越过时的策略(会持久化)",
+    "  fallback <ask|block> 操作未获放行时询问您或拦截(会持久化)",
     "  escalation           显示允许的最高复核层级",
     "  escalation <judge|tiny|smol>  设置复核上限(会持久化)",
     "  script                显示脚本入口模式",
@@ -228,6 +264,8 @@ const ZH: Dictionary = {
   reasonNoVerdict: "无可用的风险判定",
   reasonJudgeSilent: "裁判未产生任何输出",
   reasonNativeFailed: "原生裁判失败",
+  reasonTerminalReviewUnavailable: "最终复核不可用",
+  reasonReviewTimedOut: "审查超时",
   riskLow: "低风险",
   riskMedium: "中风险",
   riskHigh: "高风险",
@@ -243,8 +281,8 @@ const ZH: Dictionary = {
   deniedUserDenied: "您在确认对话框中拒绝了该命令。未执行任何内容。除非有新的依据,不要重新运行相同命令。",
   deniedDeepConfirmed: "进一步复核({0})同样判定其有风险{1}。",
   headlessNote: "此会话为无界面(headless)会话,未弹出确认对话框。",
-  analyzing: "👀 正在使用裁判模型审查命令…",
-  analyzingEval: "👀 正在使用裁判模型审查代码…",
+  analyzing: "👀 正在审查命令…",
+  analyzingEval: "👀 正在审查代码…",
   cmdOnDescription: "启用 auto-approve",
   cmdOffDescription: "停用 auto-approve",
   cmdStatusDescription: "显示当前配置",
@@ -256,9 +294,9 @@ const ZH: Dictionary = {
   cmdDisplayBothDescription: "状态栏标记与聊天提示",
   cmdRiskMediumDescription: "拦截中、高风险",
   cmdRiskHighDescription: "仅拦截高风险",
-  cmdFallbackDescription: "设置风险阈值被越过时的策略 (ask|block)",
-  cmdFallbackAskDescription: "允许的最终复核仍有风险时询问用户",
-  cmdFallbackBlockDescription: "允许的最终复核仍有风险时直接拦截",
+  cmdFallbackDescription: "设置操作未获放行时的策略 (ask|block)",
+  cmdFallbackAskDescription: "询问您仅允许这一次还是拒绝;无界面时直接拦截",
+  cmdFallbackBlockDescription: "拦截未获放行的操作(默认)",
   fallbackStatus: "回退策略: {0}",
   fallbackSwitched: "回退策略已设为 {0}。",
   cmdEscalationDescription: "设置最高复核层级 (judge|tiny|smol)",
@@ -276,8 +314,24 @@ const ZH: Dictionary = {
   scriptSwitched: "脚本入口模式已设为 {0}。",
   displayStatus: "展示方式: {0}",
   riskStatus: "拦截风险等级: {0}",
-  confirmTitle: "⚠️ 危险命令确认",
+  confirmTitle: "⚠️ 执行前审查",
   allowPrompt: "是否允许执行？",
+  confirmAllowChoice: "✅ 仅允许这一次",
+  confirmDenyChoice: "❌ 拒绝",
+  confirmReasonLabel: "原因",
+  confirmOverflowNotice: "已超出扫描器限制。该命令过长或过于复杂,无法完成扫描,且未进行任何 AI 审查。",
+  confirmCwdLabel: "工作目录",
+  confirmBaseLabel: "会话目录",
+  confirmUnknownDirectory: "未知",
+  confirmLanguageLabel: "语言",
+  confirmPtyLabel: "交互式终端 (pty)",
+  confirmAsyncLabel: "后台运行 (async)",
+  confirmResetLabel: "重置会话状态 (reset)",
+  confirmTimeoutLabel: "超时",
+  confirmSummaryLabel: "复核摘要",
+  confirmCommandLabel: "命令",
+  confirmCodeLabel: "代码",
+  confirmEscapeNote: "以转义形式显示: \\\\ 表示一个反斜杠,\\uXXXX 表示隐藏字符或保留字符",
   userDenied: "用户拒绝",
   riskUser: "用户",
   riskDeep: "深度审查",
